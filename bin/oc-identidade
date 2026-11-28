@@ -97,6 +97,7 @@ meu=""; modelo=""; provider=""; variant=""; sessao_id="$SID"; versao=""
 ID_CACHE="$HOME/.local/state/oc-identidade-cache.json"
 ID_TTL="${OC_IDENTIDADE_CACHE_TTL:-60}"
 cache_hit=""
+cache_stale=""
 if [[ -n "$SID" && "$OFFLINE" != "1" && "$ID_TTL" != "0" ]]; then
   cache_hit=$(python3 - "$ID_CACHE" "$SID" "$ID_TTL" <<'PY' 2>/dev/null
 import json,sys,time
@@ -109,7 +110,31 @@ except Exception:
     pass
 PY
 )
-  if [[ -n "$cache_hit" ]]; then
+  # MEDIDO 28/11 16:27Z: com o cache expirado E a resolucao ao vivo falhando
+  # (modelo vazio), o agent-codnome sorteava outra capacidade no hash
+  # ('smith-termux-tooling' em vez de '...-reasoning'): a identidade da sessao
+  # nao pode degradar para aleatoria. Fallback = ultimo identity conhecido.
+  if [[ -z "$cache_hit" ]]; then
+    cache_stale=$(python3 - "$ID_CACHE" "$SID" <<'PY' 2>/dev/null
+import json,sys
+path,sid=sys.argv[1],sys.argv[2]
+try:
+    e=json.load(open(path)).get(sid)
+    if e and e.get("model"):
+        print(json.dumps(e))
+except Exception:
+    pass
+PY
+    )
+  fi
+  if [[ -z "$modelo" && -n "$cache_stale" ]]; then
+  # a vivo falhou (modelo vazio): usa o ultimo identity conhecido da sessao
+  IFS=$'\t' read -r meu modelo provider variant <<< "$(python3 -c "
+import json,sys
+e=json.loads(sys.argv[1])
+print('\t'.join([e.get('server',''),e.get('model',''),e.get('provider',''),e.get('variant','')]))" "$cache_stale")"
+fi
+if [[ -n "$cache_hit" ]]; then
     meu=$(python3 -c "import json,sys;print(json.loads(sys.argv[1]).get('server',''))" "$cache_hit")
     modelo=$(python3 -c "import json,sys;print(json.loads(sys.argv[1]).get('model',''))" "$cache_hit")
     provider=$(python3 -c "import json,sys;print(json.loads(sys.argv[1]).get('provider',''))" "$cache_hit")
