@@ -5,14 +5,15 @@ Fala direto com o coord-mcp do host Linux, sem depender do cliente MCP do
 OpenCode (que pode ficar com conexão velha depois de o Tailscale piscar).
 
 MEDIDO 16/11: a rota IPv4 celular->PC pode estar morta enquanto o IPv6
-${TA_LINUX_HOST6:-fd7a:115c:a1e0::7f01:64bd} responde. O resolver testa IPv4, depois IPv6 e so
+fd7a:115c:a1e0::7f01:64bd responde. O resolver testa IPv4, depois IPv6 e so
 entao usa o tunel SSH pela LAN.
 
 MEDIDO 14/11: a rota celular->PC pela tailnet ficou assimétrica, mas a LAN
-${TA_LINUX_LAN:-192.168.15.10} continua. O `mcp` já abre um túnel SSH porDemand; este cliente
+192.168.15.10 continua. O `mcp` já abre um túnel SSH porDemand; este cliente
 passa a reutilizar o mesmo túnel local (127.0.0.1:18765) e, se ele não existe,
 cria o próprio. MCP_LAN=0 desliga o fallback; MCP_LAN=1 força o túnel.
 
+    coord-cli routes --json               # matriz TCP das rotas (sem criar tunel)
     coord-cli peers                       # quem o Linux alcança na tailnet
     coord-cli roster                      # quem é quem no roster local
     coord-cli read                        # estado do bus
@@ -24,6 +25,8 @@ cria o próprio. MCP_LAN=0 desliga o fallback; MCP_LAN=1 força o túnel.
 O MCP exige: POST /mcp com Accept: application/json, text/event-stream; o
 servidor devolve o id de sessão no header Mcp-Session-Id.
 """
+import datetime
+import ipaddress
 import json
 import os
 import socket
@@ -34,12 +37,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DIRECT_URL = os.environ.get("COORD_MCP_URL", "http://${TA_LINUX_IP4:-100.121.100.103}:8765/mcp")
-DIRECT_URL6 = os.environ.get("COORD_MCP_URL6", "http://[${TA_LINUX_HOST6:-fd7a:115c:a1e0::7f01:64bd}]:8765/mcp")
+DIRECT_URL = os.environ.get("COORD_MCP_URL", "http://100.121.100.103:8765/mcp")
+DIRECT_URL6 = os.environ.get("COORD_MCP_URL6", "http://[fd7a:115c:a1e0::7f01:64bd]:8765/mcp")
 HDRS = {"Content-Type": "application/json",
         "Accept": "application/json, text/event-stream"}
 LOCAL_PORT = 18765
-LAN_SSH = os.environ.get("MCP_LAN_SSH", "${TA_LINUX_USER:-nixos}@${TA_LINUX_LAN:-192.168.15.10}")
+LAN_SSH = os.environ.get("MCP_LAN_SSH", "nixos@192.168.15.10")
 
 
 def _aberto(host, porta, timeout=0.8):
@@ -74,7 +77,7 @@ def resolver_url():
         return DIRECT_URL, "explicita"
     modo = os.environ.get("MCP_LAN", "auto")
     u = urllib.parse.urlparse(DIRECT_URL)
-    host = u.hostname or "${TA_LINUX_IP4:-100.121.100.103}"
+    host = u.hostname or "100.121.100.103"
     porta = u.port or 80
 
     # MCP_LAN=1 força o túnel; MCP_LAN=0 só desliga o fallback LAN, mas ainda
@@ -100,6 +103,85 @@ def resolver_url():
     return DIRECT_URL, "direta-sem-tunel"
 
 
+def _url_endpoint(url):
+    u = urllib.parse.urlparse(url)
+    return u.hostname, u.port or 80
+
+
+def _lan_endpoint():
+    """Extrai host/porta do destino SSH sem expor a chave ou senha."""
+    alvo = LAN_SSH.rsplit("@", 1)[-1]
+    if alvo.startswith("["):
+        fim = alvo.find("]")
+        host = alvo[1:fim] if fim > 0 else alvo
+        resto = alvo[fim + 1:] if fim > 0 else ""
+        porta = int(resto[1:]) if resto.startswith(":") and resto[1:].isdigit() else 22
+    else:
+        host, sep, porta_txt = alvo.partition(":")
+        porta = int(porta_txt) if sep and porta_txt.isdigit() else 22
+    return host, porta
+
+
+def _route_name(prefix, host):
+    try:
+        version = ipaddress.ip_address(host).version
+        return "%s-ipv%d" % (prefix, version)
+    except ValueError:
+        return prefix
+
+
+def _tcp_probe(host, port, timeout):
+    """Mede TCP com deadline; retorna erro local, sem retry e sem side effect."""
+    started = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return {
+                "host": host,
+                "port": port,
+                "tcp": "UP",
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "timeout_s": timeout,
+            }
+    except Exception as exc:
+        return {
+            "host": host,
+            "port": port,
+            "tcp": "DOWN",
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "timeout_s": timeout,
+            "error": type(exc).__name__,
+        }
+
+
+def route_matrix(direct_timeout=2.0, lan_timeout=3.0):
+    """Matriz read-only das rotas conhecidas.
+
+    Isto e' uma prova de TCP, NAO do coord_health HTTP: TCP aberto nao prova
+    que o MCP responde. A distincao importa porque ja medimos TCP verde com
+    initialize HTTP expirado. Nao cria tunel e nao chama o host.
+    """
+    specs = []
+    p_host, p_port = _url_endpoint(DIRECT_URL)
+    s_host, s_port = _url_endpoint(DIRECT_URL6)
+    l_host, l_port = _lan_endpoint()
+    specs.append((_route_name("direta", p_host), p_host, p_port, direct_timeout))
+    if (s_host, s_port) != (p_host, p_port):
+        specs.append((_route_name("direta", s_host), s_host, s_port, direct_timeout))
+    specs.append(("ssh-lan", l_host, l_port, lan_timeout))
+
+    routes = []
+    for nome, host, port, timeout in specs:
+        item = _tcp_probe(host, port, timeout)
+        item["name"] = nome
+        routes.append(item)
+    return {
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "evidence": "tcp_only",
+        "note": "TCP aberto nao prova coord_health HTTP; nenhum tunel foi criado",
+        "routes": routes,
+    }
+
+
 def refresh_route():
     """Reescolhe IPv4/IPv6/túnel e atualiza a rota global."""
     global URL, ROUTE
@@ -107,10 +189,14 @@ def refresh_route():
     return URL, ROUTE
 
 
-URL, ROUTE = refresh_route()
+# A rota e' resolvida sob demanda. `coord-cli routes` mede as rotas sem criar
+# tunel SSH e sem depender da importacao ja ter tentado uma conexao.
+URL, ROUTE = None, "nao-resolvida"
 
 
 def post(payload, session=None):
+    if URL is None:
+        refresh_route()
     h = dict(HDRS)
     if session:
         h["Mcp-Session-Id"] = session
@@ -173,7 +259,22 @@ def call(tool, args=None):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h", "help"):
+        print(__doc__.strip())
+        return
     cmd = sys.argv[1] if len(sys.argv) > 1 else "peers"
+    if cmd == "routes":
+        data = route_matrix()
+        if "--json" in sys.argv[2:]:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print("coord-cli routes (evidencia TCP; nao prova coord_health HTTP)")
+            for item in data["routes"]:
+                print("%-14s %-28s %-4s %6sms" % (
+                    item["name"], "%s:%s" % (item["host"], item["port"]),
+                    item["tcp"], item["elapsed_ms"]))
+            print(data["note"])
+        return
     if cmd == "msg":
         to = sys.argv[2]
         msg = sys.argv[3] if len(sys.argv) > 3 else ""

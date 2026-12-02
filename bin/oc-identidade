@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/data/data/com.termux/files/usr/bin/bash
 # oc-identidade - descobre dinamicamente qual OpenCode roda a sessao atual e
 # qual o MODELO desta sessao. Nada fixo: o modelo muda entre as sessoes.
 #
@@ -147,7 +147,10 @@ fi
 # ainda pagava a chamada da CLI (~4,5s no celular).
 if [[ -z "$meu" && -n "$SID" ]]; then
   s=$(timeout "$TIMEOUT" opencode api GET "/api/session/$SID" 2>/dev/null)
-  if printf '%s' "$s" | grep -q "\"id\":\"$SID\""; then
+  # MEDIDO 02/12: o padrao `if grep -q "X"; then <<< "$var"` NUNCA executa o
+  # then - o '<<<' vira um comando vazio e o grep le o STDIN do script. Como
+  # o guard de identidade depende desta checagem, ela falhava em silencio.
+  if grep -q "\"id\":\"$SID\"" <<< "$s"; then
     meu="servico-gerenciado"
     s="$s"
   fi
@@ -161,7 +164,9 @@ if [[ -z "$meu" ]]; then
     [[ -z "$pw" ]] && continue
     for u in "${SERVERS[@]}"; do
       out=$(OPENCODE_PASSWORD="$pw" timeout "$TIMEOUT" opencode api GET "/api/session/${SID:-x}" --server "$u" 2>/dev/null)
-      if [[ -n "$SID" ]] && printf '%s' "$out" | grep -q "\"id\":\"$SID\""; then
+      # MEDIDO 02/12: mesma correcao do bloco acima (o here-string alimenta o
+      # grep; depois do 'then' ele vira comando vazio e a guarda nunca roda).
+      if [[ -n "$SID" ]] && grep -q "\"id\":\"$SID\"" <<< "$out"; then
         meu="$u"; s="$out"; break 2
       fi
     done

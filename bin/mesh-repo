@@ -10,15 +10,46 @@
 set -uo pipefail
 export PATH="$HOME/bin:$PATH"
 
-REPO="https://github.com/Kuchiriel/ai-mesh.git"
+REPO="${MESH_REPO:-https://github.com/Kuchiriel/ai-mesh.git}"
 DIR="${AI_MESH_DIR:-$HOME/ai-mesh}"
+SYNC_WORKTREE="${MESH_SYNC_WORKTREE:-$HOME/.local/share/ai-mesh-sync}"
 HOST="${MESH_HOSTNAME:-termux}"
 LOG="$HOME/.local/state/mesh-repo.log"
 mkdir -p "$(dirname "$LOG")"
 
 log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG" >/dev/null; }
 
+sync_worktree_for() {
+  # Devolve um worktree limpo no commit pedido. O worktree dedicado e' da
+  # automacao; se ele ficou sujo, cria outro path em vez de apagar trabalho.
+  local commit="$1" candidate
+  mkdir -p "$(dirname "$SYNC_WORKTREE")" 2>/dev/null
+  # (21/11) se o worktree dedicado foi movido para quarentena, recria-lo
+  # evita que cada sync gere um novo candidato com timestamp (2 em 30 min).
+  if [ ! -e "$SYNC_WORKTREE/.git" ]; then
+    if git -C "$DIR" worktree add --detach "$SYNC_WORKTREE" "$commit" >/dev/null 2>&1; then
+      printf '%s\n' "$SYNC_WORKTREE"
+      return 0
+    fi
+  fi
+  if [ -e "$SYNC_WORKTREE/.git" ] \
+     && git -C "$SYNC_WORKTREE" diff --quiet 2>/dev/null \
+     && git -C "$SYNC_WORKTREE" diff --cached --quiet 2>/dev/null; then
+    if git -C "$SYNC_WORKTREE" checkout --detach "$commit" >/dev/null 2>&1; then
+      printf '%s\n' "$SYNC_WORKTREE"
+      return 0
+    fi
+  fi
+  candidate="${SYNC_WORKTREE}-$(printf '%s' "$commit" | cut -c1-12)-$(date +%s)"
+  if git -C "$DIR" worktree add --detach "$candidate" "$commit" >/dev/null 2>&1; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
 cmd_pull() {
+  local _sync_dir
   # MEDIDO 12/11: o repo NUNCA chegava no Linux (o ~/ai-mesh de la era um
   # diretorio do home-repo, sem remote, com so catalogo/ e 3,5 dias parado).
   # Entreguei um clone em ~/projects/ai-mesh e, na manha seguinte, ele ja estava
@@ -35,15 +66,12 @@ cmd_pull() {
   if [ ! -d "$DIR/.git" ]; then
     log "clonando $REPO"
     git clone --depth 5 "$REPO" "$DIR" || { echo "falha no clone"; return 1; }
+    _sync_dir="$DIR"
   else
     # MEDIDO 11/11 (07:30): o pull roda no night-shift a cada 15 min e custa
     # 4,4 s MEDIDOS (fetch + pull + install-skills), mesmo quando o origin NAO
-    # mudou nada (medido: fetch --dry-run nao trouxe nenhuma referencia nova).
-    # Com a bateria do celular em 6% (unico no de pe), pagar 4,4 s de rede a
-    # cada 15 min para descobrir 'nada mudou' e' desperdicio.
-    # Agora: se o origin nao tem nada novo, o pull e' pulado (e o log diz).
-    # A instalacao das skills tambem so' roda quando houve mudanca real.
-    local _antes _depois _novo=0
+    # mudou nada. Agora: se o origin nao tem nada novo, o pull e' pulado.
+    local _antes _depois _dirty
     _antes=$(cd "$DIR" && git rev-parse HEAD 2>/dev/null || echo "")
     (cd "$DIR" && git fetch --depth 20 origin >/dev/null 2>&1)
     _depois=$(cd "$DIR" && git rev-parse origin/HEAD 2>/dev/null || git rev-parse origin/main 2>/dev/null || echo "")
@@ -52,22 +80,40 @@ cmd_pull() {
       echo "sync: nada novo no origin (pull pulado)"
       return 0
     fi
-    # MEDIDO 12/11: 'git pull --rebase' FALHA com a arvore suja ("cannot pull
-    # with rebase: You have unstaged changes") — e a arvore do celular esta
-    # quase sempre suja: data/curva-noite.json e' reescrito pelo job a cada
-    # ciclo. Resultado MEDIDO: 220 linhas de 'pull falhou (conflito?)' no log
-    # entre 03:13 e 04:23, e o fallback (git pull -q) falha pelo MESMO motivo
-    # (so mudava a mensagem). Ou seja: commit publicado por OUTRO host nao
-    # chegava ao celular. Agora: rebase.autoStash empilha a alteracao local,
-    # puxa e restaura — o arquivo sujo do job continua como estava.
-    (cd "$DIR" && git -c rebase.autoStash=true pull --rebase -q) || {
-      log "pull falhou (conflito real?); tentando merge"
-      (cd "$DIR" && git -c rebase.autoStash=true pull -q 2>/dev/null) || log "repo local desatualizado"
-    }
-    _novo=1
+
+    # MEDIDO 20/11: rebase.autoStash=true numa tree compartilhada deixou stages
+    # 1/2/3 e commitou conflict markers. NUNCA rebaseie uma tree suja.
+    _dirty=$(cd "$DIR" && git status --porcelain 2>/dev/null)
+    if [ -n "$_dirty" ]; then
+      log "pull: tree local suja; sem rebase/autostash; usando worktree limpo de origin/main"
+      _sync_dir=$(sync_worktree_for "$_depois")
+      if [ -z "$_sync_dir" ]; then
+        log "pull: falha ao criar worktree limpo de origin/main"
+        echo "sync: falha (tree local suja; worktree limpo indisponivel)"
+        return 1
+      fi
+      echo "  main local preservado; skills vem do commit ${_depois:0:12}"
+    else
+      if (cd "$DIR" && git -c rebase.autoStash=false pull --rebase -q); then
+        _sync_dir="$DIR"
+      else
+        log "pull falhou mesmo com tree limpa; usando worktree limpo de origin/main"
+        _sync_dir=$(sync_worktree_for "$_depois")
+        if [ -z "$_sync_dir" ]; then
+          log "repo local desatualizado e worktree limpo indisponivel"
+          echo "sync: falha (repo local desatualizado)"
+          return 1
+        fi
+      fi
+    fi
   fi
   local n
-  n=$(bash "$DIR/scripts/install-skills.sh" 2>/dev/null | tail -1)
+  n=$(bash "$_sync_dir/scripts/install-skills.sh" 2>/dev/null | tail -1)
+  if [ -z "$n" ]; then
+    log "install-skills falhou no worktree $_sync_dir"
+    echo "sync: falha ao instalar skills"
+    return 1
+  fi
   echo "sync: $n"
   # mostra o que mudou de novo
   if [ -d "$DIR/memory/episodic" ]; then
@@ -75,6 +121,8 @@ cmd_pull() {
     novos=$(find "$DIR/memory/episodic" -name "*.jsonl" -newer "$HOME/.local/state/mesh-repo.log" 2>/dev/null | wc -l | tr -d ' ')
     [ "$novos" != "0" ] && echo "  memoria nova de outros hosts: $novos arquivo(s)"
   fi
+  # O teste opcional acima pode terminar em falso; o sync em si foi bem-sucedido.
+  return 0
 }
 
 cmd_publish() {

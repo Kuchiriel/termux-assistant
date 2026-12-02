@@ -22,13 +22,15 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 
 HOME = os.path.expanduser("~")
-HOST_IP = os.environ.get("HOST_IP", "${TA_LINUX_IP4:-100.121.100.103}")
-HOST_LAN_IP = os.environ.get("HOST_LAN_IP", "${TA_LINUX_LAN:-192.168.15.10}")
+HOST_IP = os.environ.get("HOST_IP", os.environ.get("TA_LINUX_IP4", "100.121.100.103"))
+HOST_LAN_IP = os.environ.get("HOST_LAN_IP", os.environ.get("TA_LINUX_LAN", "192.168.15.10"))
 HOST_USER = os.environ.get("HOST_USER", "nixos")
 BUS_REPO = "Kuchiriel/mt5"
-BUS_ISSUE = 12
+BUS_ISSUE_OVERRIDE = os.environ.get("BUS_ISSUE", "").strip()
+BUS_LABEL = os.environ.get("BUS_LABEL", "coord").strip()
 ALIVE_MIN = 30          # mensagem no bus nos ultimos N min => agente "vivo"
 STATE = os.path.join(HOME, ".local/state")
 
@@ -325,16 +327,32 @@ def atividade_sessoes():
 
 
 # ---------------- BUS ----------------
+def bus_issue():
+    if BUS_ISSUE_OVERRIDE:
+        return BUS_ISSUE_OVERRIDE
+    query = urllib.parse.urlencode({"state": "open", "labels": BUS_LABEL, "per_page": 10})
+    raw = run(["gh", "api", f"repos/{BUS_REPO}/issues?{query}"], 90)
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return ""
+    candidates = [x for x in data if "pull_request" not in x and x.get("number")]
+    return str(candidates[0]["number"]) if candidates else ""
+
+
 def saude_bus():
     out = {"agentes": {}, "vivos": 0, "silenciosos": 0, "total": 0}
-    n = int(run(["gh", "api", f"repos/{BUS_REPO}/issues/{BUS_ISSUE}", "-q", ".comments"], 90).strip() or 0)
+    issue = bus_issue()
+    if not issue:
+        return {"erro": "nao consegui resolver o issue ativo do bus"}
+    n = int(run(["gh", "api", f"repos/{BUS_REPO}/issues/{issue}", "-q", ".comments"], 90).strip() or 0)
     if not n:
         return {"erro": "nao consegui ler o bus"}
     last_page = max((n - 1) // 100 + 1, 1)
     bodies = ""
     for p in range(max(last_page - 2, 1), last_page + 1):
         bodies += run(["gh", "api",
-                       f"repos/{BUS_REPO}/issues/{BUS_ISSUE}/comments?per_page=100&page={p}",
+                       f"repos/{BUS_REPO}/issues/{issue}/comments?per_page=100&page={p}",
                        "-q", ".[].body"], 90) + "\n--- END ---\n"
     agora = datetime.datetime.now(datetime.timezone.utc)
     ult = {}

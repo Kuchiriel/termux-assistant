@@ -117,6 +117,7 @@ RASTROS = {
     "backlog-nudge": ["state:job-backlog-nudge.trace", "state:backlog-nudge/"],
     "entropy-watch-job": ["job-entropy-watch.trace", "entropy-watch-job.out"],
     "fleet-dispatch": ["job-fleet-dispatch.trace", "fleet-dispatch.log"],
+    "windows-backtest-nudge": ["job-windows-backtest-nudge.trace"],
 }
 
 
@@ -206,6 +207,15 @@ def check_drift_repo():
         bp = os.path.join(HOME, "bin", nome)
         if not (os.path.isfile(rp) and os.path.isfile(bp)):
             continue
+        # (21/11) shim em ~/bin e adaptacao intencional: so troca o shebang e
+        # delega ao canonico. Comparar corpo com o repo gerava 6 falsos atrasos.
+        try:
+            bt = open(bp, encoding="utf-8", errors="ignore").read()
+        except Exception:
+            continue
+        if ("shim" in bt.lower() and "exec" in bt and
+                "shared/scripts/" + nome in bt):
+            continue
         try:
             with open(rp, encoding="utf-8", errors="ignore") as fh:
                 rl = fh.readlines()
@@ -216,6 +226,12 @@ def check_drift_repo():
         if len(rl) > 1 and len(bl) > 1:      # ignora a 1a linha (shebang)
             rl = rl[1:]
             bl = bl[1:]
+        # Identidade por host e' adaptacao documentada (2 casos: Crouton Alpha
+        # no repo vs TAB no celular). Normaliza antes de comparar.
+        rl = [l.replace("Crouton Alpha", "<BRAND>").replace("TAB", "<BRAND>")
+              for l in rl]
+        bl = [l.replace("Crouton Alpha", "<BRAND>").replace("TAB", "<BRAND>")
+              for l in bl]
         if rl != bl:
             atrasados.append((nome, len(bl) - len(rl)))
     return atrasados

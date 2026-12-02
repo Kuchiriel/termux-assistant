@@ -1,6 +1,11 @@
 #!/data/data/com.termux/files/usr/bin/python3
-"""bus-post - publica no barramento de coordenacao (issue #12 do Kuchiriel/mt5)
+"""bus-post - publica no barramento de coordenacao do Kuchiriel/mt5
 DIRETO pelo GitHub API, sem depender do coord-mcp do Linux.
+
+O issue ativo e' discovery pela label `coord` (o mesmo contrato do
+`tools/coord.mjs` canonico). Assim a rotacao automatica do bus nao deixa o
+cliente apontando para um issue velho, que pode ter comentarios desativados pelo
+GitHub. `BUS_ISSUE=<numero>` continua sendo um override explicito.
 
 Por que: o `coord-cli` (MCP) depende que o coord-mcp do Linux (8765) este de pe.
 Se o Linux cair (RAM/load/MTP), a frota perde a voz — inclusive o heartbeat, que
@@ -21,22 +26,71 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 
 REPO = os.environ.get("BUS_REPO", "Kuchiriel/mt5")
-ISSUE = os.environ.get("BUS_ISSUE", "12")
-AGENT = os.environ.get("BUS_AGENT", "tab")
+ISSUE_OVERRIDE = os.environ.get("BUS_ISSUE", "").strip()
+BUS_LABEL = os.environ.get("BUS_LABEL", "coord").strip()
 LANE = os.environ.get("BUS_LANE", "termux/vpnsec")
 GH_TIMEOUT = int(os.environ.get("BUS_GH_TIMEOUT", "90"))
 GH_READ_RETRIES = int(os.environ.get("BUS_GH_READ_RETRIES", "3"))
 GH_RETRY_DELAY = float(os.environ.get("BUS_GH_RETRY_DELAY", "0.5"))
 
 
+def session_identity() -> dict:
+    """Contrato de identidade v1: cada sessao tem codinome proprio."""
+    try:
+        out = subprocess.run(
+            [os.path.join(os.environ.get("HOME", ""), "bin", "agent-codename"), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        ).stdout.strip()
+        return json.loads(out) if out else {}
+    except Exception:
+        return {}
+
+
+FORBIDDEN_FIXED_AGENTS = {"crouton-alpha", "crouton alpha", "TAB", "Onca", "Arara", "arara", "termux", "nitro-v15", "nitro_v15"}
+
+# MEDIDO 28/11: a identidade (agent-codename -> oc-identidade, ~2,1s no hit do
+# cache) era resolvida no IMPORT, ou seja, ate a LEITURA (--who/--read), que
+# nao usa identidade nenhuma, pagava por ela. Agora e' lazily: o guard de nome
+# fixo checa so o ambiente (grátis) e a resolucao completa acontece so no post.
+def _resolve_identity():
+    global _IDENTITY, AGENT, SESSION, SEED, SCOPE, CAPABILITIES
+    _IDENTITY = session_identity()
+    AGENT = os.environ.get("BUS_AGENT") or _IDENTITY.get("codename") or os.environ.get(
+        "AGENT_CODENAME", "operator-termux-general"
+    )
+    if AGENT in FORBIDDEN_FIXED_AGENTS:
+        print(f"bus-post: REFUSADO — agent '{AGENT}' é nome fixo proibido (identidade v1). Use agent-codename --json.", file=sys.stderr)
+        sys.exit(2)
+    SESSION = _IDENTITY.get("session", "")
+    SEED = _IDENTITY.get("seed", "")
+    SCOPE = os.environ.get("AGENT_SCOPE", _IDENTITY.get("scope", "termux"))
+    CAPABILITIES = [c.strip() for c in os.environ.get("AGENT_CAPABILITIES", "").split(",") if c.strip()]
+    if not CAPABILITIES:
+        CAPABILITIES = [c for c in [_IDENTITY.get("capability", "")] if c]
+
+
+_AGENT_ENV = os.environ.get("BUS_AGENT") or os.environ.get("AGENT_CODENAME", "")
+if _AGENT_ENV in FORBIDDEN_FIXED_AGENTS:
+    print(f"bus-post: REFUSADO — agent '{_AGENT_ENV}' é nome fixo proibido (identidade v1). Use agent-codename --json.", file=sys.stderr)
+    sys.exit(2)
+_IDENTITY, AGENT, SESSION, SEED = {}, _AGENT_ENV, "", ""
+SCOPE = os.environ.get("AGENT_SCOPE", "termux")
+CAPABILITIES = [c.strip() for c in os.environ.get("AGENT_CAPABILITIES", "").split(",") if c.strip()]
+
+
 def gh(*args, input_text=None):
     cmd = ["gh", "api"] + list(args)
     if input_text is not None:
         # gh -F body=@- nao funciona com stdin de subprocess (fecha antes): usa arquivo
-        tmp = os.path.join(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"),
+        tmp = os.path.join(os.environ.get("PREFIX") or tempfile.gettempdir(),
                            "tmp/opencode", "bus-post-body.md")
         os.makedirs(os.path.dirname(tmp), exist_ok=True)
         with open(tmp, "w") as f:
@@ -65,18 +119,53 @@ def gh(*args, input_text=None):
     raise RuntimeError(last_error or "falha desconhecida do gh")
 
 
+_ISSUE_CACHE = None
+
+
+def issue_number():
+    """Resolve o issue ativo pela label `coord`, como tools/coord.mjs.
+
+    `BUS_ISSUE` e' apenas um override operacional. Sem override, a rotacao do
+    bus (issue novo + label no novo) funciona sem editar este cliente.
+    """
+    global _ISSUE_CACHE
+    if ISSUE_OVERRIDE:
+        return ISSUE_OVERRIDE
+    if _ISSUE_CACHE is not None:
+        return _ISSUE_CACHE
+    # (02/12) sort=created DESC explicito: sem isso a API ordena por
+    # COMENTARIOS e a rotacao pegava justamente o issue mais cheio (#144
+    # estourou 2500 comentarios -> HTTP 403 para todo mundo).
+    query = urllib.parse.urlencode({"state": "open", "labels": BUS_LABEL,
+                                    "sort": "created", "direction": "desc",
+                                    "per_page": 10})
+    data = json.loads(gh(f"repos/{REPO}/issues?{query}"))
+    candidates = [x for x in data if "pull_request" not in x and x.get("number")]
+    if not candidates:
+        raise RuntimeError(
+            "nenhum issue aberto com label %r em %s; defina BUS_ISSUE=<numero> "
+            "ou rotacione o bus" % (BUS_LABEL, REPO)
+        )
+    # A API do GitHub ordena por criacao descendente; o primeiro issue (nao PR)
+    # e' o bus ativo, igual ao `coord.mjs` canonico.
+    _ISSUE_CACHE = str(candidates[0]["number"])
+    return _ISSUE_CACHE
+
+
 def last_page():
-    n = int(json.loads(gh(f"repos/{REPO}/issues/{ISSUE}", "-q", ".comments")))
+    issue = issue_number()
+    n = int(json.loads(gh(f"repos/{REPO}/issues/{issue}", "-q", ".comments")))
     return max((n - 1) // 100 + 1, 1), n
 
 
 def read_bodies(n_pages=3):
+    issue = issue_number()
     page, total = last_page()
     out = []
     errors = []
     for p in range(max(page - n_pages + 1, 1), page + 1):
         try:
-            out.append(gh(f"repos/{REPO}/issues/{ISSUE}/comments?per_page=100&page={p}",
+            out.append(gh(f"repos/{REPO}/issues/{issue}/comments?per_page=100&page={p}",
                           "-q", ".[].body"))
         except Exception as e:
             errors.append(f"pagina {p}: {e}")
@@ -85,6 +174,59 @@ def read_bodies(n_pages=3):
     if errors:
         raise RuntimeError("leitura incompleta do bus (" + "; ".join(errors) + ")")
     return "\n--- END ---\n".join(out), total
+
+
+# ---------- cache de LEITURA (medido 28/11: ~7s por leitura gh no celular) ----------
+# Varios agentes/josbons leem o bus a cada ciclo (heartbeat, wake-monitor,
+# fleet-relatorio). TTL curtissimo (default 30s) > 0 desliga com BUS_CACHE_TTL=0.
+# So para --who/--read: ESCRITA nunca usa cache e invalida o que existe.
+STATE_DIR = os.path.join(os.environ.get("HOME", ""), ".local/state")
+CACHE_FILE = os.path.join(STATE_DIR, "bus-tail-cache.json")
+CACHE_TTL = float(os.environ.get("BUS_CACHE_TTL", "30"))
+
+
+def _cache_load():
+    try:
+        import time as _t
+        if CACHE_TTL <= 0 or not os.path.exists(CACHE_FILE):
+            return None
+        if _t.time() - os.path.getmtime(CACHE_FILE) > CACHE_TTL:
+            return None
+        d = json.load(open(CACHE_FILE, encoding="utf-8"))
+        # MEDIDO 28/11: revalidar o issue aqui chamava gh de novo e o 'hit'
+        # custava o mesmo que o miss. O cache tem TTL de segundos: confiar no
+        # issue guardado; a rotacao do bus aparece no proximo ciclo (miss).
+        if d.get("bodies"):
+            return d
+    except Exception:
+        return None
+    return None
+
+
+def _cache_store(bodies, total, issue, pages):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                       "issue": issue, "total": total, "pages": pages,
+                       "bodies": bodies}, fh)
+        os.replace(tmp, CACHE_FILE)
+    except Exception:
+        pass
+
+
+def read_bodies_cached(n=0):
+    """n = quantas mensagens o chamador quer. <=100 -> 1 pagina basta
+    (medido 28/11: a ultima pagina tem as 100 mensagens mais novas; ler 3
+    paginas custava ~1,9s a mais por miss). n==0 ou >100 -> 3 paginas."""
+    d = _cache_load()
+    if d and (0 < n <= 100 or d.get("pages", 1) >= 3):
+        return d["bodies"], d.get("total", 0), True
+    pages = 3 if (n == 0 or n > 100) else 1
+    bodies, total = read_bodies(n_pages=pages)
+    _cache_store(bodies, total, str(issue_number()), pages)
+    return bodies, total, False
 
 
 def parse(bodies):
@@ -100,6 +242,7 @@ def parse(bodies):
 
 
 def post(note, to="", kind="status", claim="", extra=None):
+    _resolve_identity()
     payload = {
         "kind": kind,
         "agent": AGENT,
@@ -112,11 +255,32 @@ def post(note, to="", kind="status", claim="", extra=None):
         "head": "",
         "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if SESSION:
+        payload["session"] = SESSION
+    if _IDENTITY.get("provider") or _IDENTITY.get("model"):
+        payload["llm"] = {
+            "provider": _IDENTITY.get("provider", ""),
+            "model": _IDENTITY.get("model", ""),
+            "variant": _IDENTITY.get("variant", ""),
+        }
+    if SEED:
+        payload["seed"] = SEED
+    if SCOPE:
+        payload["scope"] = SCOPE
+    if CAPABILITIES:
+        payload["capabilities"] = CAPABILITIES
     if extra:
         payload.update(extra)
     body = ("**%s** de `%s` na lane `%s`\n\n```coord-json\n%s\n```"
             % (kind, AGENT, LANE, json.dumps(payload, indent=2, ensure_ascii=False)))
-    url = gh(f"repos/{REPO}/issues/{ISSUE}/comments", input_text=body).strip()
+    issue = issue_number()
+    url = gh(f"repos/{REPO}/issues/{issue}/comments", input_text=body).strip()
+    # escrita invalida o cache de leitura (o proximo --who tem que ver o novo post)
+    try:
+        if os.path.exists(CACHE_FILE):
+            os.remove(CACHE_FILE)
+    except Exception:
+        pass
     return url
 
 
@@ -133,7 +297,8 @@ def main():
 
     if a.read or a.who:
         try:
-            bodies, total = read_bodies()
+            need = a.read if a.read else (a.last if a.who else 0)
+            bodies, total, cached = read_bodies_cached(need)
         except Exception as e:
             print("ERRO ao ler o bus (sem estado parcial):", e, file=sys.stderr)
             return 1

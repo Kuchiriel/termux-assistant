@@ -36,14 +36,25 @@ import time
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local/state")
+# (20/11) os scripts RUNTIME em ~/bin podem ser apenas shims de 5 linhas que
+# apontam para o canonico em ai-mesh/shared/scripts — era la que vivia a
+# referencia ao estado, e o auditor chamava o arquivo de orfao.
 FONTES = [os.path.join(HOME, "bin"), os.path.join(HOME, "hooks"),
-          os.path.join(HOME, ".config/opencode")]
+          os.path.join(HOME, ".config/opencode"),
+          os.path.join(HOME, "ai-mesh", "shared", "scripts")]
 MANIFEST_DIR = os.path.join(HOME, "docs")
 MANIFEST_GLOB = "quarentena-state-orfaos-*.json"
 # Sidecars ativos cujo nome e' derivado por codigo, portanto nao aparece
 # literalmente nas fontes. Nao sao orfaos.
 GENERATED_SIDECARS = {
     "ta-state.cache.meta": "sidecar do cache ta-state (ativo)",
+    # (20/11) estado ativo do auto-improve: gravado pelo proprio gerador de
+    # fila; o nome e construido em codigo, entao a busca literal nao o ve.
+    "auto-improve-last.json": "estado ativo do auto-improve (dedupe/cooldown)",
+    "auto-improve-precision.jsonl": "historico ativo de snapshots de precisao por wake",
+    "auto-improve-remote-cap.json": "cap de MAX_REMOTE com histerese (lido por effective_remote_cap)",
+    "auto-improve-sources.json": "saude das fontes do gerador (lido por source_failures/source_health)",
+    "auto-improve-remote-cap.lock": "lock vivo do writer atomico do cap",
 }
 
 
@@ -63,7 +74,7 @@ def texto_dos_fontes():
             dns[:] = [d for d in dns if d not in ("__pycache__", ".git")]
             for fn in fns:
                 p = os.path.join(dp, fn)
-                if os.path.abspath(p) == eu:
+                if os.path.abspath(p) == eu or os.path.basename(p) == os.path.basename(eu):
                     continue
                 try:
                     if os.path.getsize(p) > 4 * 1024 * 1024:
@@ -113,7 +124,12 @@ def mantidos_por_manifesto():
                 "manifesto": os.path.basename(path),
             }
     for nome, motivo in GENERATED_SIDECARS.items():
-        base = nome[:-5] if nome.endswith(".meta") else ""
+        if nome.endswith(".meta"):
+            base = nome[:-5]
+        elif nome.endswith((".json", ".jsonl", ".lock")):
+            base = nome
+        else:
+            base = ""
         if base and os.path.isfile(os.path.join(STATE, base)):
             conhecidos[nome] = {"motivo": motivo, "manifesto": "gerado-ativo"}
     return conhecidos

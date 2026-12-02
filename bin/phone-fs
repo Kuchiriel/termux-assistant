@@ -36,6 +36,7 @@ Subcomandos:
     propose moves --from-list ARQ.json      # mapa explicito {de,para} (taxonomia)
     plans [--json]
     apply <plan_id> [--yes] [--dry-run]
+    cancel <plan_id> --reason "motivo"   # cancela apenas plano proposto; move nada
     catalog [--json] [--out ARQ] [--compare ARQ] [--full] [--include-personal]
     sensitive [--json]              # itens de risco no storage (so metadados)
     roots
@@ -51,6 +52,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -65,7 +67,17 @@ READ_ROOTS = [
     os.path.join(HOME, "docs"),
     os.path.join(HOME, "archive"),
     os.path.join(HOME, "projects"),
+    os.path.join(HOME, "ai-mesh"),
     SSD,
+]
+# (21/11) prefixos ESTREITOS de MUTACAO: apenas os worktrees ai-mesh-sync-*
+# criados pelo sync do ai-mesh e os caches temporarios ta-state.cache.* que
+# o mktemp deixou para tras. Nao abre ~/.local/share nem leitura geral de
+# ~/.local/state — qualquer outro arquivo continua fora do allowlist.
+ALLOW_PREFIXES = [
+    os.path.join(HOME, ".local/share/ai-mesh-sync-"),
+    os.path.join(HOME, ".local/state/ta-state.cache."),
+    os.path.join(HOME, ".local/state/mesh-repo-sync-three-wakes.json"),
 ]
 
 # NUNCA tocados (pessoais/sensíveis) — nem para leitura automatica.
@@ -102,6 +114,9 @@ def in_allowlist(path):
     for r in READ_ROOTS:
         rr = os.path.realpath(r)
         if real == rr or real.startswith(rr.rstrip("/") + "/"):
+            return True
+    for prefix in ALLOW_PREFIXES:
+        if real.startswith(os.path.realpath(prefix)):
             return True
     return False
 
@@ -161,6 +176,25 @@ def log_call(tool, args, outcome="ok", extra=""):
 
 def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_json_atomic(path, payload):
+    """Replace a plan JSON atomically; no partially written lifecycle record."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def resolve(p):
@@ -510,6 +544,37 @@ def cmd_propose(a):
     return 0
 
 
+def cmd_cancel(a):
+    """Cancel only a proposed plan. No file is moved, copied or deleted."""
+    path = os.path.join(PLANS, a.plan_id + ".json")
+    if not os.path.isfile(path):
+        log_call("cancel", [a.plan_id], "error", "plano inexistente")
+        print("phone-fs: plano inexistente:", a.plan_id, file=sys.stderr)
+        return 1
+    try:
+        with open(path, encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except Exception as exc:
+        log_call("cancel", [a.plan_id], "error", type(exc).__name__)
+        print("phone-fs: plano invalido:", type(exc).__name__, file=sys.stderr)
+        return 1
+    status = str(plan.get("status") or "")
+    if status != "proposto":
+        log_call("cancel", [a.plan_id], "error", "status=%s" % status)
+        print("phone-fs: somente plano proposto pode ser cancelado; status=%s" % status,
+              file=sys.stderr)
+        return 2
+    plan["status"] = "cancelado"
+    plan["cancelled_at"] = now_iso()
+    plan["cancel_reason"] = a.reason
+    write_json_atomic(path, plan)
+    log_call("cancel", [a.plan_id], "ok", "motivo=%s" % a.reason[:180])
+    print(json.dumps({"plan": a.plan_id, "status": "cancelado",
+                      "cancelled_at": plan["cancelled_at"],
+                      "reason": a.reason, "moved": 0}, ensure_ascii=False, indent=1))
+    return 0
+
+
 def cmd_restore(a):
     """Desfaz um plano ja executado, devolvendo cada arquivo ao lugar de origem.
 
@@ -643,6 +708,10 @@ def cmd_apply(a):
     if plan.get("status") == "executado":
         print("plano ja executado")
         return 0
+    if plan.get("status") == "cancelado":
+        log_call("apply", [a.plan_id], "error", "plano cancelado")
+        print("phone-fs: plano cancelado; requeue nao e permitido", file=sys.stderr)
+        return 2
 
     if plan.get("acao") == "moves":
         return apply_moves(plan, a)
@@ -774,10 +843,23 @@ def cmd_catalog(a):
 
     --compare ARQ: cruza com um catalogo/inventario JSON de outro host (ou o
     inventory/termux.json local, para detectar drift).
+    --exclude-root exclui uma raiz do catalogo (path, basename ou 'ssd');
+    use ao cruzar phone x HD para nao recontar o proprio SSD como identidade.
     Pastas pessoais (DCIM/Documents/Pictures/Music/Movies) sao ignoradas por
     padrao — use --include-personal so com o owner's OK.
     """
-    roots = [r for r in READ_ROOTS if (not a.root or a.root in r)]
+    selected = [r for r in READ_ROOTS if (not a.root or a.root in r)]
+    requested_excludes = {str(x) for x in (getattr(a, "exclude_root", None) or [])}
+    roots = []
+    excluded_roots = []
+    for root_path in selected:
+        labels = {root_path, os.path.basename(root_path)}
+        if root_path == SSD:
+            labels.add("ssd")
+        if requested_excludes & labels:
+            excluded_roots.append(root_path)
+        else:
+            roots.append(root_path)
     entries = []
     puladas_pessoais = 0
     for r in roots:
@@ -844,6 +926,8 @@ def cmd_catalog(a):
         "vazios_ignorados": arquivos_vazios,
         "duplicatas_por_raiz": por_raiz,
         "pulados_pastas_pessoais": puladas_pessoais,
+        "roots_incluidas": list(roots),
+        "roots_excluidas": list(excluded_roots),
         "duplicatas": dup_groups,
         "regras": {
             "intocaveis": sorted(MUTATION_DENY),
@@ -857,7 +941,7 @@ def cmd_catalog(a):
             with open(a.compare) as fh:
                 other = json.load(fh)
             out["comparado_com"] = a.compare
-            out["comparacao"] = compare_catalog(entries, other)
+            out["comparacao"] = compare_catalog(entries, other, roots=roots)
         except Exception as e:
             out["comparacao"] = {"erro": str(e)[:200]}
 
@@ -890,6 +974,17 @@ def cmd_catalog(a):
             "duplicatas": dup_map,
             "files": files,
         }
+        # MEDIDO 02/12: o v1 (formato que o LINUX consome via SSH 8022) era
+        # construido SEM o campo 'comparacao' que o proprio phone-fs calcula
+        # acima (out["comparacao"]). O 'catalog-summary' le o campo do
+        # catalogo -> entao o caminho via SSH seguia cego, mesmo com
+        # --compare fornecido. PROVA no celular: rodar
+        # `phone-fs catalog --formato-v1 --compare <inventario>` produzia um
+        # v1 com keys [duplicatas, files, formato, host, resumo, roots, ts] e
+        # "tem 'comparacao'? False". Agora o v1 carrega o mesmo campo.
+        if "comparacao" in out:
+            v1["comparacao"] = out["comparacao"]
+            v1["comparado_com"] = out.get("comparado_com", "")
         with open(base + ".json", "w") as f:
             json.dump(v1, f, ensure_ascii=False, indent=1)
         with open(base + "-hashes.json", "w") as f:
@@ -928,15 +1023,22 @@ def cmd_catalog(a):
     return 0
 
 
-def compare_catalog(entries, other):
+def compare_catalog(entries, other, roots=None):
     """Cruza o catalogo local (com sha256) com um JSON de outro host.
 
     Aceita 2 formatos:
       a) catalogo com {"arquivos":[{path,sha256,...}]} -> cruza hash (duplicatas entre hosts)
       b) inventario com {"roots":[{root, maiores:[{path,size}]}]} -> mede DRIFT
          (o arquivo ainda existe? o tamanho bate?)
+
+    MEDIDO 02/12: `roots` (as raizes QUE ESTE catalogo cobriu) e' parametro,
+    nao variavel de modulo — 'roots' era local de cmd_catalog e usar o nome
+    aqui dava NameError em tempo de execucao ("name 'roots' is not
+    defined"). Sem isso, a comparacao do v1 saia como {"erro": ...} e o
+    Linux recebia um campo inutil.
     """
     res = {}
+    covered_roots = [str(r) for r in (roots or [])]
     local_by_path = {e["path"]: e for e in entries}
     local_hashes = {}
     for e in entries:
@@ -975,8 +1077,18 @@ def compare_catalog(entries, other):
     # (b) drift contra o inventario
     if isinstance(other, dict) and isinstance(other.get("roots"), list):
         drifted, missing, ok = [], [], 0
-        fora_politica = []
+        # MEDIDO 02/12: contadores (antes era lista, e o consumidor quer
+        # escalar). Ver a nota de 'drift' abaixo.
+        fora_politica = 0
+        # MEDIDO 02/12: raiz do inventario que o catalogo NAO cobre e' ESCOPO,
+        # nao mudanca de arquivo. Sem esta distincao, um delta de escopo
+        # apareceria como "drift" de centenas de arquivos — numero que
+        # assusta e nao informa. O `catalog` (mesma casa) ja conta
+        # 'raiz_fora_do_catalogo' e o `catalog-summary` ja publica.
+        raiz_fora = 0
         for r in other["roots"]:
+            raiz = str(r.get("root") or "")
+            coberta = any(raiz == str(rr) for rr in roots)
             for m in (r.get("maiores") or []):
                 p = m.get("path")
                 if not p:
@@ -987,7 +1099,10 @@ def compare_catalog(entries, other):
                 # aparecia como DRIFT "presente mas nao catalogado" — falso
                 # positivo que faz o relatorio de drift nao significar nada.
                 if is_personal_dir(p):
-                    fora_politica.append(p)
+                    fora_politica += 1
+                    continue
+                if not coberta:
+                    raiz_fora += 1
                     continue
                 if p not in local_by_path:
                     if not os.path.exists(p):
@@ -1004,11 +1119,21 @@ def compare_catalog(entries, other):
                 else:
                     ok += 1
         res["modo"] = "drift"
-        res["arquivos_conferidos"] = ok + len(drifted) + len(missing)
+        res["arquivos_conferidos"] = (ok + len(drifted) + len(missing)
+                                      + fora_politica + raiz_fora)
         res["iguais"] = ok
-        res["drift"] = drifted[:40]
-        res["sumiram_do_inventario"] = missing[:40]
-        res["fora_por_politica"] = len(fora_politica)
+        # MEDIDO 02/12: o 'catalog-summary' publica no bus a comparacao e o
+        # SEU allowlist so aceita escalar (int/float/str/bool) — um LISTA
+        # seria descartada em silencio e o relatorio sairia sem o numero que
+        # importa. Por isso aqui 'drift' e 'sumiram_do_inventario' sao
+        # CONTAGENS, e o detalhe fica em campos *_detalhe (sem caminho no
+        # relatorio agregado; quem quiser auditar le o JSON do catalogo).
+        res["drift"] = len(drifted)
+        res["sumiram_do_inventario"] = len(missing)
+        res["drift_detalhe"] = drifted[:40]
+        res["sumiram_detalhe"] = missing[:40]
+        res["fora_por_politica"] = fora_politica
+        res["raiz_fora_do_catalogo"] = raiz_fora
     return res
 
 
@@ -1137,8 +1262,9 @@ def main():
     p = sub.add_parser("propose"); p.add_argument("acao", choices=["move", "quarantine", "moves"]); p.add_argument("--match"); p.add_argument("--root"); p.add_argument("--to"); p.add_argument("--note"); p.add_argument("--author"); p.add_argument("--from-list"); p.set_defaults(fn=cmd_propose)
     p = sub.add_parser("plans"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_plans)
     p = sub.add_parser("apply"); p.add_argument("plan_id"); p.add_argument("--yes", action="store_true"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(fn=cmd_apply)
+    p = sub.add_parser("cancel"); p.add_argument("plan_id"); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_cancel)
     p = sub.add_parser("restore"); p.add_argument("plan_id"); p.add_argument("--yes", action="store_true"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(fn=cmd_restore)
-    p = sub.add_parser("catalog"); p.add_argument("--json", action="store_true"); p.add_argument("--root"); p.add_argument("--out"); p.add_argument("--compare"); p.add_argument("--full", action="store_true"); p.add_argument("--include-personal", action="store_true"); p.add_argument("--formato-v1", action="store_true", help="grava tambem no formato catalogo/v1 (consumido pelo catalog-cross)"); p.set_defaults(fn=cmd_catalog)
+    p = sub.add_parser("catalog"); p.add_argument("--json", action="store_true"); p.add_argument("--root"); p.add_argument("--exclude-root", action="append", default=[], help="exclui uma raiz do catalogo (path, basename ou 'ssd'); repetivel"); p.add_argument("--out"); p.add_argument("--compare"); p.add_argument("--full", action="store_true"); p.add_argument("--include-personal", action="store_true"); p.add_argument("--formato-v1", action="store_true", help="grava tambem no formato catalogo/v1 (consumido pelo catalog-cross)"); p.set_defaults(fn=cmd_catalog)
     p = sub.add_parser("sensitive"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_sensitive)
     p = sub.add_parser("roots"); p.set_defaults(fn=cmd_roots)
     p = sub.add_parser("ocr-chamadas")
