@@ -1,0 +1,104 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# tune - atalhos para as telas do Android que resolvem tela/proximidade/bateria,
+# porque o Termux (sem root) NAO consegue ler nem escrever settings, dumpsys ou
+# sysfs (medido: settings get/put vazio, /sys/class/power_supply sem acesso).
+# O que ele faz: abre a tela exata e diz o que tocar.
+#
+#   tune tela          # tela do sistema (com o passo a passo)
+#   tune listar        # todas as telas
+#   tune stayawake     # abre as Opcoes do desenvolvedor (Stay awake while charging)
+#   tune developer     # idem
+#   tune display       # brilho / tempo de tela
+#   tune security      # tela de seguranca / biometria
+#   tune battery       # economia de bateria / uso
+#   tune apps          #-apps do sistema
+
+set -uo pipefail
+
+abrir() { timeout 10 am start -a "$1" >/dev/null 2>&1 && echo "abriu: $1" || echo "nao abriu: $1"; }
+
+passo_a_passo() {
+  cat <<'EOF'
+
+O QUE TOCAR (o Termux nao consegue mexer nisso):
+
+1) TELA APAGANDO SOZINHA — SEM ATIVAR OPCOES DO DESENVOLVEDOR
+   IMPORTANTE: ativar Opcoes do desenvolvedor (principalmente USB debugging/ADB)
+   FAZ APP DE BANCO PARAR DE FUNCIONAR no aparelho - varios bancos brasileiros
+   checam esse estado e bloqueiam o app. Por isso a ordem aqui e:
+     (a) SEM NADA: Configuracoes > Tela > "Tempo de tela inactivity" -> 30 min
+         ou 1 hora. Resolve 90% do incômodo e nao mexe em nada sensível.
+     (b) SEM NADA: em Android 11 a tela nao apaga durante uma videochamada/
+         leitura de PDF de qualquer app. Deixe o navegador aberto com um
+         documento ou video se precisar da tela acesa por um tempo.
+     (c) SEM OPCOES DO DESENVOLVEDOR: um app utilitario de "keep screen on"
+         (F-Droid) segura a tela com FLAG_KEEP_SCREEN_ON, sem ADB e sem
+         developer options. Nao instale nada que exija ADB.
+     (d) TESTE no Termux: o `termux-dialog` abre uma Activity do Termux:API;
+         com um dialogo aberto a tela tende a nao apagar. Use como painel:
+             termux-dialog -t "Tela acesa" -i "toque em OK quando terminar"
+     (e) SE E PRECISO MESMO do "Stay awake while charging": ative as Opcoes do
+         desenvolvedor, ative "Permanecer acordado enquanto a carga estiver
+         ligada" e DESLIGUE o "Depuracao USB" (e a depuracao OEM). Desligue
+         USB debugging depois de usar e teste o app de banco de novo.
+2) SENSOR DE PROXIMIDADE APAGANDO A TELA ALEATORIAMENTE
+   O modo "bolso" do sensor de proximidade e o que corta a tela quando ele
+   entende que o celular esta no bolso. Duas causas comuns, sem root:
+     (a) CAPINHA ou PELICULA fina demais/grossa demais: o sensor fica sempre
+         coberto -> a tela apaga sozinha o tempo todo. Teste: tirar a capinha
+         (ou a pelicula) e ver se para. Se parar, e isso.
+     (b) ajustar o comportamento do sensor: em alguns Motorola/Android 11,
+         Configuracoes > Aplicativos > Mostrar apps do sistema > Google >
+         Servicos do Google Play > ... > "sensor de proximidade" ou
+         Configuracoes > Seguranca > Face unlock (o Android 11 tem Face Unlock
+         em Opcoes do desenvolvedor, mas e experimental e usa a camera).
+   O Termux nao expoe o sensor de proximidade (dumpsys sensorservice negado),
+   entao o ajuste fino nao da para ser feito por aqui.
+
+3) BATERIA VELHA QUE NAO SEGURA CARGA
+   Diagnostico pelo Termux (battery-monitor status): temperatura, corrente,
+   tensao e charge_counter. Se a temperatura subir muito durante o uso, a
+   bateria esta degradada (quente -> cai a carga -> swelta).
+   Medidas que ajudam:
+     - carregamento OTIMIZADO/adaptativo (se o Motorola tiver): evita carga 100%
+       rapida com calor;
+     - brilho automatico e sem "sempre ligado" (always-on display);
+     - tirar apps que ficam em primeiro plano (o Termux nao ve o consumo, mas
+       o Android mostra em Configuracoes > Bateria);
+     - nao deixar o Termux com servicos ociosos: "oc-ram --stop-idle" e
+       "sshd-remote stop" quando nao for usar.
+   Limite honesto: ciclo, capacidade de projeto e "saude" real so aparecem em
+   dumpsys battery / root; o Termux:API da so o charge_counter (proxy de ciclos).
+
+4) ACELERAR O APARELHO SEM ROOT
+   - Termux nao altera o Android, mas: (a) versao mais nova do Termux (F-Droid
+     ou GitHub - a da Play Store esta congelada); (b) menos jobs/servicos em
+     background (use "oc-ram", "sshd-remote stop", "termux-job-scheduler
+     --cancel"); (c) armazenamento folgado (feito: ~4 GB liberados);
+     (d) jobs pesados com nice/ionice para nao competir com a UI;
+     (e) debloat de apps do fabricante precisa de ADB do PC (pm disable-user
+     a partir do Termux e negado).
+
+EOF
+}
+
+case "${1:-tela}" in
+  listar)
+    for a in android.settings.DISPLAY_SETTINGS android.settings.APPLICATION_DEVELOPMENT_SETTINGS \
+             android.settings.SECURITY_SETTINGS android.settings.BATTERY_SAVER_SETTINGS \
+             android.settings.APPLICATION_SETTINGS android.settings.SOUND_SETTINGS \
+             android.settings.WIRELESS_SETTINGS android.settings.DATA_USAGE_SETTINGS \
+             android.settings.LOCATION_SOURCE_SETTINGS android.settings.FACE_UNLOCK_SETTINGS \
+             android.settings.DREAM_SETTINGS; do
+      printf "  %-48s " "$a"; abrir "$a" >/dev/null 2>&1 && echo "abriu" || echo "nao disponivel"
+    done
+    ;;
+  stayawake|developer) abrir android.settings.APPLICATION_DEVELOPMENT_SETTINGS; passo_a_passo ;;
+  display)              abrir android.settings.DISPLAY_SETTINGS; passo_a_passo ;;
+  security)             abrir android.settings.SECURITY_SETTINGS; passo_a_passo ;;
+  battery)              abrir android.settings.BATTERY_SAVER_SETTINGS; passo_a_passo ;;
+  apps)                 abrir android.settings.APPLICATION_SETTINGS; passo_a_passo ;;
+  face)                 abrir android.settings.FACE_UNLOCK_SETTINGS 2>/dev/null || abrir android.settings.SECURITY_SETTINGS; passo_a_passo ;;
+  tela)                 passo_a_passo ;;
+  *) echo "uso: $0 {tela|listar|stayawake|display|security|battery|apps|face}"; exit 2 ;;
+esac

@@ -1,0 +1,41 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# mcp-tunnel — alcanca os MCPs do host mesmo quando a rota tailnet IPv4 esta morta.
+#
+# Descoberto 18/11: o ssh -L escuta em [::1] (IPv6 localhost), nao em 127.0.0.1.
+# O MCP responde em http://100.121.100.103:8765/mcp dentro do host, e o tunel
+# encaminha [::1]:18765 -> 100.121.100.103:8765. 18 tools confirmadas.
+#
+# Uso: mcp-tunnel servers | tools coord | search X | call coord_workitem '{...}'
+set -uo pipefail
+export PATH="$HOME/bin:$PATH"
+HOST6='nixos@fd7a:115c:a1e0::7f01:64bd'
+PIDF="$HOME/.local/state/mcp-tunnel.pid"
+LOG="$HOME/.local/state/mcp-tunnel.log"
+mkdir -p "$(dirname "$PIDF")"
+
+ensure_tunnel() {
+  if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then return 0; fi
+  ssh -6 -N -o ConnectTimeout=8 -o ExitOnForwardFailure=yes \
+    -L 18765:100.121.100.103:8765 -L 18766:100.121.100.103:8766 \
+    "$HOST6" >"$LOG" 2>&1 &
+  echo $! > "$PIDF"
+  sleep 3
+  timeout 5 curl -s -o /dev/null -w '' "http://[::1]:18765/mcp" 2>/dev/null || true
+}
+
+ensure_tunnel
+TMP=$(mktemp "$PREFIX/tmp/mcp-tunnel-conf.XXXXXX.json")
+cat > "$TMP" <<'JSON'
+{
+  "coord": {"url": "http://[::1]:18765/mcp", "desc": "coord via tunel SSH"},
+  "knowledge": {"url": "http://[::1]:18766/mcp", "desc": "RAG via tunel SSH"}
+}
+JSON
+HOME_TMP="$HOME/.config/mcp-servers.json"
+cp "$HOME_TMP" "$HOME_TMP.ta-backup" 2>/dev/null || true
+cp "$TMP" "$HOME_TMP"
+~/bin/mcp --atualizar "$@"
+RC=$?
+cp "$HOME_TMP.ta-backup" "$HOME_TMP" 2>/dev/null || true
+rm -f "$TMP"
+exit $RC

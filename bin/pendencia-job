@@ -1,0 +1,19 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# pendencia-job - o que o AGENDADOR chama (job 115), a cada 30 min.
+#
+# POR QUE O WRAPPER (mesma licao do job 103, medido 12/11): o agendador do
+# Android so recebe o CAMINHO do script — nao passa argumento. Se eu apontasse
+# o job direto pro `pendencia`, ele rodaria o resumo (e imprimiria em lugar
+# nenhum), nunca o `--lembrar`. O wrapper e' quem da o argumento.
+#
+# Custo: 1 wake a cada 30 min. O `pendencia` so notifica se houver decisao
+# aberta E fora do cooldown/adiamento — na maioria das vezes sai calado.
+
+set -uo pipefail
+export PATH="$HOME/bin:$PREFIX/bin:$PATH"
+
+timeout 60 "$HOME/bin/pendencia" --lembrar >/dev/null 2>&1
+rc=$?
+printf '%s rc=%d\n' "$(date +%s)" "$rc" \
+  >> "$HOME/.local/state/job-pendencia.trace" 2>/dev/null
+exit 0

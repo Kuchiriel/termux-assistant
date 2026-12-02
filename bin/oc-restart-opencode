@@ -1,0 +1,16 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Reinicia o servico do OpenCode v2.2.5 (o 'opencode' upstream) SEM matar a tool call atual.
+# Uso: oc-restart-opencode [segundos]
+#
+# ATENCAO: existe OUTRO OpenCode no aparelho, o 'opencode2' v2.0.0-android-termux.2
+# (servico em 127.0.0.1:28570). A sessao do agente roda no 'opencode' v2.2.5
+# (servico em 127.0.0.1:52031). Este helper reinicia o 2.2.5.
+set -u
+delay="${1:-5}"
+case "$delay" in
+  ''|*[!0-9]*) echo "uso: oc-restart-opencode [segundos]"; exit 2 ;;
+esac
+log="${TMPDIR:-$PREFIX/tmp}/opencode/service-restart-225.log"
+mkdir -p "$(dirname "$log")"
+nohup bash -c "sleep $delay; opencode service restart >> '$log' 2>&1; echo '--- config ---' >> '$log'; opencode api GET /api/config >> '$log' 2>&1" >/dev/null 2>&1 &
+echo "restart do opencode 2.2.5 agendado em ${delay}s (log: $log)"

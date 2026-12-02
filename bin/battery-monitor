@@ -1,0 +1,124 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# battery-monitor - saude e desgaste da bateria do celular, via Termux:API.
+#
+# O Termux:API expoe o que importa sem root:
+#   percentage, health, temperature (C), voltage (mV), current (uA, + carregando
+#   / - descarregando) e charge_counter (uAh acumulado = proxy de ciclos).
+# Nao expoe ciclo_count nem capacidade de projeto (exigem dumpsys/root), entao
+# medimos o desgaste pelo DELTA do charge_counter ao longo do tempo.
+#
+# Uso:
+#   battery-monitor status        # leitura de agora
+#   battery-monitor log           # grava uma linha no historico (CSV)
+#   battery-monitor trend [dias]  # desgaste nos ultimos N dias (default 7)
+#   battery-monitor watch         # log a cada 15 min e avisa no ntfy se piorar
+#
+# CSV: ~/.local/state/battery.csv  (timestamp,level,health,temp,voltage,current,counter)
+
+set -uo pipefail
+CSV="$HOME/.local/state/battery.csv"
+mkdir -p "$(dirname "$CSV")"
+[[ -f "$CSV" ]] || echo "ts,level,health,temp_c,voltage_mv,current_ua,counter_uah" > "$CSV"
+
+read_bat() {
+  command -v termux-battery-status >/dev/null 2>&1 || { echo "termux-battery-status ausente"; exit 1; }
+  termux-battery-status 2>/dev/null
+}
+
+jget() { python3 -c "
+import sys,json
+try:
+    d=json.load(sys.stdin); print(d.get('$1') if d.get('$1') is not None else '')
+except Exception: print('')"; }
+
+status() {
+  local b; b=$(read_bat)
+  [[ -z "$b" ]] && { echo "sem leitura"; exit 1; }
+  local lvl temp volt cur cnt health plugged
+  lvl=$(printf '%s' "$b" | jget percentage)
+  temp=$(printf '%s' "$b" | jget temperature)
+  volt=$(printf '%s' "$b" | jget voltage)
+  cur=$(printf '%s' "$b" | jget current)
+  cnt=$(printf '%s' "$b" | jget charge_counter)
+  health=$(printf '%s' "$b" | jget health)
+  plugged=$(printf '%s' "$b" | jget plugged)
+  printf 'nivel      : %s%%\n' "$lvl"
+  printf 'saude      : %s\n' "$health"
+  printf 'temperatura: %s C\n' "$temp"
+  printf 'tensao     : %s mV\n' "$volt"
+  if [[ -n "$cur" && -n "$volt" ]]; then
+    printf 'consumo    : %s mA (%s)\n' "$(python3 -c "print(round($cur/1000,1))")" "$([[ $cur -lt 0 ]] && echo descarregando || echo carregando)"
+  fi
+  printf 'charge_ctr : %s uAh (%s Ah acumulados)\n' "$cnt" "$(python3 -c "print(round(${cnt:-0}/1e6,2))")"
+  printf 'carregando : %s\n' "$plugged"
+  #heuristicas
+  if [[ -n "$temp" ]] && python3 -c "import sys;sys.exit(0 if float('$temp')>=42 else 1)"; then
+    printf '\n  !! temperatura alta (>=42C): possivel swelling/dano e queda de carga. Tire da tomada/carregador e nao use carga rápida.\n'
+  fi
+  if [[ -n "$health" && "$health" != "GOOD" && "$health" != "UNKNOWN" ]]; then
+    printf '\n  !! saude da bateria: %s (troque a bateria)\n' "$health"
+  fi
+}
+
+log() {
+  local b; b=$(read_bat)
+  [[ -z "$b" ]] && return 1
+  printf '%s,%s,%s,%s,%s,%s,%s\n' "$(date +%s)" \
+    "$(printf '%s' "$b" | jget percentage)" "$(printf '%s' "$b" | jget health)" \
+    "$(printf '%s' "$b" | jget temperature)" "$(printf '%s' "$b" | jget voltage)" \
+    "$(printf '%s' "$b" | jget current)" "$(printf '%s' "$b" | jget charge_counter)" >> "$CSV"
+  echo "registrado: $(tail -1 "$CSV")"
+}
+
+trend() {
+  local dias="${1:-7}"; local corte; corte=$(( $(date +%s) - dias * 86400 ))
+  python3 - "$CSV" "$corte" <<'PY'
+import csv, sys, time
+path, corte = sys.argv[1], int(sys.argv[2])
+rows = []
+try:
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            try: rows.append((int(r["ts"]), int(r["counter_uah"] or 0), float(r["temp_c"] or 0), int(r["level"] or 0)))
+            except Exception: pass
+except FileNotFoundError:
+    print("sem historico"); raise SystemExit
+if len(rows) < 2:
+    print(f"preciso de 2+ amostras (tenho {len(rows)}). Rode 'battery-monitor log' algumas vezes.")
+    raise SystemExit
+win = [r for r in rows if r[0] >= corte] or rows
+win.sort()
+dias = max((win[-1][0] - win[0][0]) / 86400, 0.01)
+dc = win[-1][1] - win[0][1]
+print(f"janela     : {len(win)} amostras em {dias:.2f} dia(s)")
+print(f"charge_ctr : {win[0][1]} -> {win[-1][1]} uAh (delta {dc} uAh = {dc/1e6:.3f} Ah)")
+print(f"consumo    : {dc/1e6/dias:.3f} Ah/dia")
+print(f"ciclos/ano : {dc/1e6/dias*365:.0f} (aprox, se 1 ciclo = 1 Ah)")
+print(f"temp max   : {max(r[2] for r in win):.1f} C | temp media: {sum(r[2] for r in win)/len(win):.1f} C")
+print(f"nivel min  : {min(r[3] for r in win)}%")
+PY
+}
+
+watch() {
+  local antes=""
+  while true; do
+    local b; b=$(read_bat)
+    if [[ -n "$b" ]]; then
+      local temp lvl cnt; temp=$(printf '%s' "$b" | jget temperature); lvl=$(printf '%s' "$b" | jget percentage); cnt=$(printf '%s' "$b" | jget charge_counter)
+      printf '%s,%s,%s,%s,%s,%s,%s\n' "$(date +%s)" "$lvl" "$(printf '%s' "$b" | jget health)" "$temp" "$(printf '%s' "$b" | jget voltage)" "$(printf '%s' "$b" | jget current)" "$cnt" >> "$CSV"
+      if [[ -n "$temp" ]] && python3 -c "import sys;sys.exit(0 if float('$temp')>=42 else 1)"; then
+        command -v ntfy >/dev/null 2>&1 && ntfy publish --priority=high "crouton-alerta" "bateria quente: ${temp}C (nivel ${lvl}%)" >/dev/null 2>&1 || true
+      fi
+      antes="$cnt"
+    fi
+    sleep 900
+  done
+}
+
+case "${1:-status}" in
+  status) status ;;
+  log) log ;;
+  trend) trend "${2:-7}" ;;
+  watch) watch ;;
+  *) echo "uso: $0 {status|log|trend [dias]|watch}"; exit 2 ;;
+esac

@@ -1,0 +1,20 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# battery-monitor-job - o que o AGENDADOR chama (job 103), a cada 15 min.
+#
+# POR QUE EXISTE (medido 12/11): o job 103 apontava direto para `battery-monitor`,
+# e o script faz `case "${1:-status}"` — sem argumento ele so MOSTRA o status e
+# NUNCA grava no CSV. Resultado: o job rodava de 15 em 15 min sem deixar rastro,
+# e o jobs-audit classificava como "ATRASADO". Quem alimentava o battery.csv era
+# o `night-shift`, que para ao amanhecer (ultima linha 06:54, o dia todo parado).
+# O agendador nao passa argumento (so o caminho do script), entao o wrapper e'
+# o jeito de dar o `log` sem reescrever o battery-monitor.
+
+set -uo pipefail
+export PATH="$HOME/bin:$PREFIX/bin:$PATH"
+
+timeout 60 "$HOME/bin/battery-monitor" log 2>/dev/null
+rc=$?
+# rastro por execucao: e' o que o jobs-audit le (job-battery-monitor.trace)
+printf '%s %s\n' "$(date +%s)" "$([ $rc -eq 0 ] && echo ok || echo "rc=$rc")" \
+  >> "$HOME/.local/state/job-battery-monitor.trace"
+exit 0

@@ -1,0 +1,121 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""perm-check - quais permissoes do Android o Termux:API realmente tem.
+
+POR QUE EXISTE: metade dos "nao funciona" do Termux nao e' bug — e' permissao
+negada, e o comando falha em SILENCIO (volta vazio, nao volta erro). Aqui cada
+capacidade e' testada de verdade e, quando falha, sai a tela EXATA pra corrigir.
+
+    perm-check            # tabela (OK / BLOQUEADO / so-1o-plano)
+    perm-check --json
+    perm-check --teste    # manda uma notificacao de teste com botao
+
+Nada aqui sai do celular; nenhuma permissao e' pedida pelo script (quem pede e'
+o app Termux:API, na tela do Android).
+"""
+import json
+import os
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+TESTE = os.path.join(HOME, ".cache/perm-check")
+
+
+def rodar(cmd, timeout=25):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:  # noqa: BLE001
+        return 1, "", str(e)
+
+
+# (nome, comando, como saber que funcionou, correcao no Android)
+CHECKS = [
+    ("bateria", ["termux-battery-status"], lambda o: '"percentage"' in o,
+     "Ajustes > Apps > Termux:API > Permissoes"),
+    ("wifi", ["termux-wifi-connectioninfo"], lambda o: '"ssid"' in o or '"ip"' in o,
+     "Ajustes > Apps > Termux:API > Permissoes > Localizacao (o Android exige "
+     "localizacao para ler o SSID)"),
+    ("notificacao (enviar)", ["termux-notification", "--title", "perm-check",
+                              "--content", "teste do canal", "--id", "perm-check"],
+     lambda o: True, "Ajustes > Apps > Termux:API > Permissoes > Notificacoes"),
+    ("notificacao (ler)", ["termux-notification-list"], lambda o: len(o) > 2,
+     "Ajustes > Apps > Acesso especial > Acesso a notificacoes > Termux:API"),
+    ("localizacao", ["termux-location", "-p", "network", "-r", "once"],
+     lambda o: '"latitude"' in o,
+     "Ajustes > Apps > Termux:API > Permissoes > Localizacao"),
+    ("camera", ["termux-camera-info"], lambda o: '"facing"' in o,
+     "Ajustes > Apps > Termux:API > Permissoes > Camera"),
+    ("microfone", ["termux-microphone-record", "-l", "1", "-f",
+                   os.path.join(TESTE + ".m4a")],
+     lambda o: os.path.isfile(TESTE + ".m4a"),
+     "Ajustes > Apps > Termux:API > Permissoes > Microfone"),
+    ("contatos", ["termux-contact-list"], lambda o: o.startswith("["),
+     "Ajustes > Apps > Termux:API > Permissoes > Contatos"),
+    ("SMS", ["termux-sms-list", "-l", "1"], lambda o: o.startswith("["),
+     "Ajustes > Apps > Termux:API > Permissoes > SMS"),
+    ("chamadas", ["termux-call-log", "-l", "1"], lambda o: o.startswith("["),
+     "Ajustes > Apps > Termux:API > Permissoes > Telefone"),
+    ("area de transferencia", ["termux-clipboard-get"], lambda o: True,
+     "Ajustes > Apps > Termux:API > Permissoes (ou copie algo antes de testar)"),
+    ("keystore", ["termux-keystore", "list"], lambda o: True,
+     "Ajustes > Apps > Termux:API > Permissoes"),
+]
+
+
+def checar():
+    os.makedirs(os.path.dirname(TESTE), exist_ok=True)
+    linhas = []
+    for nome, cmd, ok, fix in CHECKS:
+        rc, out, err = rodar(cmd, timeout=40 if nome == "localizacao" else 25)
+        passou = rc == 0 and ok(out)
+        linhas.append({
+            "nome": nome,
+            "estado": "OK" if passou else "BLOQUEADO",
+            "rc": rc,
+            "detalhe": (err or out or "")[:120].replace("\n", " "),
+            "corrigir": None if passou else fix,
+        })
+    # a fala tem limite proprio: precisa do Termux em primeiro plano
+    linhas.append({
+        "nome": "fala -> texto", "estado": "SO-1o-PLANO", "rc": 0,
+        "detalhe": "abre a folha do Google; no background volta vazio",
+        "corrigir": None,
+    })
+    return linhas
+
+
+def main(argv):
+    j = "--json" in argv
+    linhas = checar()
+    bloqueados = [l for l in linhas if l["estado"] == "BLOQUEADO"]
+
+    if j:
+        print(json.dumps({"checks": linhas, "bloqueados": len(bloqueados)},
+                         ensure_ascii=False, indent=1))
+        return 1 if bloqueados else 0
+
+    print("%-24s %-13s %s" % ("capacidade", "estado", "detalhe"))
+    for l in linhas:
+        print("%-24s %-13s %s" % (l["nome"], l["estado"], l["detalhe"][:56]))
+    if bloqueados:
+        print("\nCOMO LIBERAR:")
+        vistos = set()
+        for l in bloqueados:
+            if l["corrigir"] in vistos:
+                continue
+            vistos.add(l["corrigir"])
+            print("  - %s" % l["corrigir"])
+        print("\n  (depois de liberar, rode `perm-check` de novo)")
+    else:
+        print("\ntudo liberado.")
+    return 1 if bloqueados else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

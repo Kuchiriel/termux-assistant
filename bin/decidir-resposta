@@ -1,0 +1,25 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# decidir-resposta - registra a resposta de uma pergunta feita por `decidir`.
+#
+# ESTE e' o comando que os BOTOES da notificacao executam:
+#     ~/bin/decidir-resposta <id> <n>
+#
+# O Termux:API abre uma sessao NOVA para rodar a acao: PATH enxuto, cwd no $HOME.
+# Por isso: caminho absoluto, PATH explicito, nada de depender do shell do usuario.
+# Se o botao nao fizer nada, o motivo #1 e' `allow-external-apps` desligado em
+# ~/.termux/termux.properties (veja ~/docs/permissoes-android.md).
+
+set -uo pipefail
+export PATH="/data/data/com.termux/files/home/bin:/data/data/com.termux/files/usr/bin:$PATH"
+export HOME="/data/data/com.termux/files/home"
+
+ID="${1:-}"
+N="${2:-}"
+
+if [ -z "$ID" ] || [ -z "$N" ]; then
+  echo "uso: decidir-resposta <id> <n>" >&2
+  exit 2
+fi
+
+cd "$HOME" || exit 1
+exec "$HOME/bin/decidir" --responder "$ID" --opcao "$N"

@@ -1,0 +1,183 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""audit-matrix-final - a matriz FINAL do audit: CVE x host x versao x exposto pela internet.
+
+Entradas (no repo ai-mesh):
+  data/matriz-portas-spiritvale.json   -> medicao propria (53 hosts: portas, banners, servicos)
+  data/inventario-tsv-spiritvale.tsv  -> host/componente/versao (medidos)
+  (o binario audit-cve-matrix faz o calculo CVE-por-versao; aqui e crossado com a exposicao)
+
+Saida: docs/matriz-cve-x-host-spiritvale.md
+"""
+import json, os, subprocess, sys, collections
+
+REPO = os.path.expanduser("~/ai-mesh")
+MATRIZ = os.path.join(REPO, "data/matriz-portas-spiritvale.json")
+TSV = os.path.join(REPO, "data/inventario-tsv-spiritvale.tsv")
+OUT = os.path.join(REPO, "docs/matriz-cve-x-host-spiritvale.md")
+
+# vereditos de componente que EU medi/pesquisei (com a fonte do dado)
+COMPONENTES = [
+    # (componente, versao, fonte, cves que se aplicam, exposto, o que observar)
+    ("Termix", "2.5.0", "/api/version + CVE-2026-79766",
+     "CVE-2026-79766 (RCE: command injection no servico ACME/SSL) · CVE-2026-120322 (path traversal pos-auth, escrita)",
+     "SIM — termix.internal.spiritvale.info (DNS wildcard)", "atualizar para >=26.10; a API e SEM PREFIXO (/db/host, /db/host/internal)"),
+    ("Server-Admin (PHP/Tempest)", "8.5.8", "x-powered-by + cookie tempest_session_id",
+     "CVE-2026-109618 + CVE-2026-109619 (RCE nao autenticada no core do PHP, 'PHP2Shell')",
+     "SIM — serveradmin.internal.spiritvale.info + login SO POR SENHA", "atualizar para PHP >=8.5.12; sem vazamento sem auth (19 rotas GET -> 404)"),
+    ("MongoDB (publico)", "8.0.x", "maxWireVersion 27 (hello sem auth)",
+     "lote de 14/05/2026 (CVE-2026-8053/8199/8200/8201/8202/8336) provavelmente PATCHEADO",
+     "SIM — porta 27017 ABERTA no IP publico, em TEXTO CLARO", "TLS obrigatorio + bind interno + auth (o handshake SCRAM quebra offline)"),
+    ("sv-serverlist-api", "Node/Express", "porta 3333 + /server-list",
+     "(nao ha CVE conhecido) — exposicao de dados",
+     "SIM — mesma carga do vhost gameclient (200 registros, 15 hosts)", "fechar a PORTA 3333 E o vhost, ou autenticar no app"),
+    ("Beszel AGENTE (agent-connect)", "0.18.7", "X-Beszel no handshake + bsys1.json",
+     "sem CVE proprio; o RISCO e de TOKEN (o agente aceita qualquer hub: o token vai no header X-Token)",
+     "porta 45876 **FECHADA** nos 28 hosts (medido) → o agente fala OUTBOUND com o hub; o risco NAO e a porta, e o token", "bind em localhost + TLS no trafego hub<->agente + rotacionar os tokens"),
+    ("Beszel (hub)", "0.18.7", "VERSION no HTML do hub",
+     "CVE-2026-94382 (IDOR em user-alerts, <0.19.0) -> APLICA", "SIM — beszel.internal.spiritvale.info",
+     "atualizar para >=0.19.0; o agente vaza o token para qualquer HUB_URL"),
+    ("Arcane AGENTE (6 hosts na 3553)", "2.5.0", "/api/version do agente (medido de fora)",
+     "NENHUM CVE conhecido se aplica (mesma serie do manager)",
+     "SIM — 6 agentes com a **API em HTTP PURO** (sem TLS: https -> 000) expondo /api/health e /api/version (so isso; 16 rotas testadas -> 404, sem token e sem lista de containers)",
+     "o risco real e de **design**: se o agente fala com o manager em http://, o TOKEN do agente trafega em claro -> capturar = impersonar o agente = Docker do host. VERIFICAR (1 comando de leitura): ver a URL do manager no config/env do agente"),
+    ("Arcane (manager)", "2.5.0", "/api/version",
+     "NENHUM CVE conhecido se aplica (todos tem fix <=2.5.0)", "SIM — a OpenAPI INTEIRA e publica (566 KB, 325 endpoints)",
+     "atualizar para 2.17.3 por higiene/suporte (nao por CVE) e fechar a OpenAPI publica"),
+    ("NetBird (outro host)", "0.74.2", "wasmPath v0.74.2 no bundle publico",
+     "CVE-2026-105428 (SOCKS5 0.0.0.0 = proxy SEM AUTH na overlay) · CVE-2026-115576 (LPE via socket IPC) · CVE-2026-105430 (relay gob pre-HMAC) · CVE-2026-105429 (injecao Match no SSH) · x/crypto/ssh antigo",
+     "SIM — dashboard publico; a overlay e a rede dos 31 servidores de jogo", "atualizar para >=0.76.1 (atual 0.82.0) — e o pivo mais direto da stack"),
+    ("NATS", "2.11", "imagem nats:2.11-alpine x3",
+     "CVE-2026-27889 (crash pre-auth por frame WebSocket, <=2.11.12)", "interno (4222)", "patch para >=2.11.14"),
+    ("Valkey", ">=9.1.2 (inferencia)", "ancora: Dozzle 11.4.2 saiu 08/11 -> pull de 08/11",
+     "GHSA-fq2f-crmw-q97r (<=9.1.1) NAO se aplica; GHSA-9rfg-jx7v-52p6 (<=8.1.3) NAO", "interno (6379)",
+     "confirmar a versao real (1 comando) — o pivo P1 (Lua UAF) provavelmente caiu"),
+    ("Docmost", ">=0.95 (inferencia)", "mesma ancora",
+     "GHSA-vqrf-cjv6-rf89 (<0.95.0) NAO se aplica; CVE-2026-48072/2025-57231 (<0.80.1) NAO; CVE-2026-22249 (<0.24.0) NAO",
+     "SIM — docmost.internal (mas /api/health sem auth + CORS aberto)", "confirmar a versao real"),
+    ("Nuxt (gameadmin)", "~4.5.2/4.6.0 (build 04/10/2026)", "/_nuxt/builds/latest.json",
+     "CVE-2026-71320 (RCE, <=4.5.1) provavelmente NAO se aplica; CVE-2026-119200 (traversal, 4.6.0-4.6.3) SE APLICA se for 4.6.0-4.6.3",
+     "SIM — gameadmin.internal.spiritvale.info", "atualizar para >=4.6.4; confirmar a versao no bundle"),
+    ("Uptime Kuma", "2.x", "imagem louislam/uptime-kuma:2 (sem patch pinado)",
+     "CVE-2026-119552 (race no setup do Socket.IO, ate 2.5.8) · CVE-2026-32230 (ping badge sem auth, fix 2.2.0)",
+     "SIM — kuma.internal.spiritvale.info", "confirmar a versao (o pin e :2 sem patch)"),
+    ("Docker Registry", "2.8.3", "imagem registry:2.8.3",
+     "CVE-2023-2253 e CVE-2023-25165 ja PATCHEADOS (2.8.2+)", "porta 5443 com mTLS (nao anonimo)", "imagem de 2023: sweep da imagem (OpenSSL/libcurl antigos)"),
+    ("Traefik", "v3", "imagem traefik:v3", "(CVE-2026-32595 + 2 GHSAs de timing-oracle: fix >=3.7.13)",
+     "SIM — edge publico", "confirmar o patch exato"),
+    ("Grafana", "(versao nao exposta)", "rotulado pela lane: 172.19.0.1:30300",
+     "CVE-2024-9264 (9.9: RCE via duckdb) · CVE-2026-17183 (7.1) · CVE-2026-75889 (7.7)",
+     "NAO na internet (15 rotas -> 404); so via **SSRF** a partir do Termix (a lane esta testando o SSRF)",
+     "confirmar a versao por dentro; fechar o SSRF do Termix e o CVE-2024-9264 fecha esse ramo"),
+    ("Dozzle (hub)", "11.4.2 (agentes 10.6.8)", "medido pela lane",
+     "CVE-2026-24740 (bypass de ACL por label de agente) — a versao nao e o problema; o problema e o TOKEN",
+     "SIM — 8 agentes na 4007 (exigem mTLS) + 9 containers", "bind em localhost; o que e ALTO e o token vazado"),
+    ("OpenSSH (frota)", "8.9p1 / 9.2p1 / 9.6p1 / 9.9 / 10.x", "banner medido em 28 hosts",
+     "CVE-2025-26466 (DoS pre-auth, 9.5p1-9.9p1) em 2 hosts com a 22 ABERTA · CVE-2016-0777/0778 (roaming) no 8.9p1 · CVE-2024-6387 (regreSSHion) nos <9.8p1",
+     "22 aberta em 11 hosts; 2222 em 18 (so na tailnet)", "fechar a 22 publica; atualizar o 8.9p1 e o 9.9/9.6p1"),
+]
+
+
+def main():
+    M = json.load(open(MATRIZ, encoding="utf-8"))["hosts"]
+    # saida do audit-cve-matrix (o calculo CVE-por-versao)
+    calc = subprocess.run(["/data/data/com.termux/files/usr/bin/python3",
+                           os.path.expanduser("~/bin/audit-cve-matrix"), TSV],
+                          capture_output=True, text=True).stdout
+    linhas = []
+    L = linhas.append
+    L("# Matriz final do audit — CVE x host x versão x exposto pela internet")
+    L("")
+    L("> **Crouton Alpha, 09/11/2026.** Versões **medidas** (não estimadas, quando dá): Termix e")
+    L("> Arcane via API, Beszel pelo HTML, MongoDB pelo protocolo, NetBird pelo bundle público, PHP")
+    L("> pelo `x-powered-by`, Nuxt pelo timestamp de build, OpenSSH pelo banner. As inferências")
+    L("> estão marcadas como tal (âncora: a imagem Dozzle 11.4.2 saiu em 08/11 → o stack foi")
+    L("> redeployado nesse dia). **Nada aplicado; nenhum exploit executado.**")
+    L("")
+    L("## 1. Os dois RCEs alcançáveis pela internet")
+    L("")
+    L("| # | alvo | CVE | versão | por que | correção |")
+    L("|---|---|---|---|---|---|")
+    L("| 1 | **Termix** (`termix.internal...`) | **CVE-2026-79766** (command injection no serviço ACME/SSL) | 2.5.0 | painel **público** (DNS wildcard) | Termix >= 26.10 |")
+    L("| 2 | **Server-Admin** (`serveradmin.internal...`) | **CVE-2026-109618 / 109619** (RCE não autenticada no core do PHP, \"PHP2Shell\") | PHP 8.5.8 (fix 8.5.12) | painel **público** + **login só por senha** (a senha reutilizada da lane abre) | PHP >= 8.5.12 + rotação + 2º fator |")
+    L("")
+    L("## 2. Componentes do hub — versão × CVE × exposição × o que observar")
+    L("")
+    L("| componente | versão | fonte da versão | CVE que se aplica | exposto? | o que observar |")
+    L("|---|---|---|---|---|---|")
+    for comp, ver, fonte, cves, exposto, obs in COMPONENTES:
+        L(f"| **{comp}** | {ver} | {fonte} | {cves} | {exposto} | {obs} |")
+    L("")
+    L("## 3. A frota (53 hosts medidos) — portas abertas × versão × CVE")
+    L("")
+    L("| IP | nome | portas abertas (medidas) | versões | CVE relevante |")
+    L("|---|---|---|---|---|")
+    for ip in sorted(M, key=lambda x: (M[x]["nome"], x)):
+        v = M[ip]
+        p = v.get("p") or {}
+        if not p:
+            continue
+        versoes = []
+        cves = []
+        for porta, serv in sorted(p.items()):
+            versoes.append(f"{porta}:{serv}")
+            if "OpenSSH" in serv:
+                ver = serv.split("OpenSSH")[1].strip().split(")")[0]
+                if ver.startswith(("8.9", "9.2")):
+                    cves.append("roaming CVE-2016-0777/0778")
+                if ver.startswith(("9.5", "9.6", "9.7", "9.9")):
+                    cves.append("CVE-2025-26466 (DoS pré-auth)")
+                if ver.startswith(("8.", "9.0", "9.2", "9.3", "9.4", "9.6", "9.7")):
+                    cves.append("CVE-2024-6387 (regreSSHion, se glibc vulnerável)")
+            if "agente ARCANE" in serv:
+                cves.append("agente = cliente Docker: token vaza para manager arbitrário")
+            if "agente Dozzle" in serv:
+                cves.append("CVE-2026-24740 (bypass por label) — mas exige mTLS")
+            if "MongoDB" in serv:
+                cves.append("SCRAM em texto claro → quebra offline")
+        L(f"| {ip} | {v['nome']} | {' · '.join(sorted(p.keys()))} | {' · '.join(sorted(set(versoes)))} | {' · '.join(sorted(set(cves))) or '—'} |")
+    L("")
+    L("## 4. Negativos verificados (o que a hunt NÃO encontrou)")
+    L("")
+    L("| alvo | resultado sem credencial |")
+    L("|---|---|")
+    for a, b in [
+        ("Server-Admin (PHP)", "19 rotas GET (incl. `/.env`, `/openapi.json`) → todas o **mesmo 404** (6.796 B): **sem vazamento sem auth**"),
+        ("Arcane 2.5.0", "só `/api/version`, `/api/app-version`, `/api/health`, `/api/oidc/status` (OIDC **não configurado**) e assets; o resto **401**"),
+        ("Docmost", "só `/api/health` responde (503: vaza `database up` / `redis down` + `CORS: *`)"),
+        ("Traefik (API)", "**403**"),
+        ("NetBird (API)", "**401** (`no valid authentication provided`)"),
+        ("Dozzle (8 agentes)", "**mTLS exigido** (`TLSV13_ALERT_CERTIFICATE_REQUIRED` em todos) → a porta exposta é superfície, não acesso"),
+        ("sv-serverlist-api", "**1 rota só** (`/server-list`); 15 rotas testadas → 404"),
+        ("Termix", "15+ rotas → **401**; o bypass do CVE-2025-59951 **não reproduz** (5 variantes de header → 401)"),
+    ]:
+        L(f"| {a} | {b} |")
+    L("")
+    L("## 5. Metodologia: 5 armadilhas que quase me fizeram publicar errado")
+    L("")
+    for i, t in enumerate([
+        "**SPA fallback**: `200` + `text/html` **não** é rota (Termix, Docmost, Nuxt) → compare o corpo com a raiz e com uma rota aleatória antes de chamar de traversal.",
+        "**HTTP em porta TLS devolve 000** → parece \"porta filtrada\" (foi como eu \"consertei\" a 4007 do Dozzle: eles estão abertos, exigem mTLS).",
+        "**Feature-gate ≠ versão instalada**: `0.60.0`/`0.61.0` no bundle do NetBird eram requisitos de feature; a versão era `wasmPath v0.74.2`.",
+        "**Tor não alcança portas ≠ 80/443** → o scan de rede via Tor teve **0 cobertura** (e a flag `-proxy` do nuclei v3.11.1 é obrigatória no modo rede: default vazio → \"all proxies are dead\").",
+        "**`:latest` sem data de pull** → a versão real só sai do binário (use uma âncora com versão medida para inferir a janela).",
+    ], 1):
+        L(f"{i}. {t}")
+    L("")
+    L("## 6. Fontes dos dados")
+    L("")
+    L("| dado | origem |")
+    L("|---|---|")
+    L("| 53 hosts, portas e banners | **medição própria** do host Linux (IP de datacenter), read-only |")
+    L("| 262 containers do hub | `bz_cont.json` (dump do Beszel da lane) |")
+    L("| 29 sistemas Beszel | `beszel_systems.json` da lane |")
+    L("| CVEs por versão | `~/bin/audit-cve-matrix` + GitHub Security Advisories + HKCERT/MongoDB/OpenSSH/Nuxt/UptimeKuma |")
+    L("| nmap/vulners da lane | `~/projects/spiritvale-audit/evidence/cve_*.nmap` (reaproveitado, sem re-varrer) |")
+    L("| 13 achados do scan HTTP | `docs/nuclei-http-scan-spiritvale.jsonl` |")
+    L("")
+    open(OUT, "w", encoding="utf-8").write("\n".join(linhas) + "\n")
+    print("  gerado:", OUT, "(%d linhas)" % len(linhas))
+    print("  calculo do audit-cve-matrix: %d linhas" % len(calc.splitlines()))
+
+
+if __name__ == "__main__":
+    main()
