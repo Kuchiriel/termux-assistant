@@ -31,13 +31,24 @@ DESC=${ITEM#*$'\t'}
 [ -z "$IID" ] && { echo "(sem id)"; exit 0; }
 
 # escolhe um agente IDLE (nao spawn, que custa caro e demora)
-AGENT=$(timeout 20 curl -s http://nitro-v15.tailbcc368.ts.net/hub/api/agents \
+# MEDIDO 02/12: a URL antiga (proxy do Tailscale /hub) esta MORTA - o
+# 'tailscale serve' do host nao tem config nenhum ('No serve config'), entao
+# http://nitro-v15.tailbcc368.ts.net/hub/api/agents dava 000 e este script
+# NUNCA achava agente idle (mediavel: curl 000). A rota viva e' o Vite 5173 do
+# host Linux pela tailnet IPv4: /api/agents responde 200 (medido).
+#
+# MEDIDO 02/12 (2o bug): so 3 dos 49 agentes idle tem o campo 'codename' - os
+# outros tem 'name' (que e' o TEXTO do prompt, nao um identificador). Ler so
+# 'codename' descartava 46 de 49. Agora aceito os dois, com o 'name' so como
+# ultimo recurso (porque nao serve para '--to').
+AGENT=$(timeout 20 curl -s http://100.121.100.103:5173/api/agents \
   | python3 -c 'import json,sys
 try: d=json.load(sys.stdin)
 except Exception: raise SystemExit
 for a in d.get("agents",[]):
  if a.get("status")=="idle" and not str(a.get("codename","")).startswith("spawn"):
-  print(a["codename"]); break' 2>/dev/null)
+  c=a.get("codename") or a.get("name")
+  if c: print(c); break' 2>/dev/null)
 [ -z "$AGENT" ] && { echo "(nenhum agente idle)"; exit 0; }
 
 TAREA="ID:$IID FILA DA FROTA — $DESC. ACEITE: artefato commitado no repo canônico + 1 linha no bus (issue #12). Ao terminar, marque o item done (coord_workitem action=done item_id=$IID project=frota) e rode: ~/projects/nixos-ai/scripts/fleet-dispatch — para acordar o próximo agente. Não responda só 'feito': entregue."

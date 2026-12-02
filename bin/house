@@ -207,19 +207,33 @@ def _web_base() -> str:
     if base:
         return base.rstrip("/")
     # Termux TAMBEM reporta sys.platform == "linux": nao use isso para
-    # distinguir. O proxy do Tailscale serve o hub em /hub, entao o caminho
-    # externo e /hub/house; no Linux local e :8091/house.
+    # distinguir.
+    #
+    # MEDIDO 02/12: o proxy do Tailscale (/hub) esta MORTA - o 'tailscale
+    # serve' do host nao tem config ('No serve config'), entao
+    # http://nitro-v15.tailbcc368.ts.net/hub dava 000. A rota viva e' o Vite
+    # 5173 do host Linux pela tailnet IPv4 (medido 200). No Linux local, o
+    # mesmo 5173 (o hub foi migrado do 8091 para o Vite).
     termux = ("com.termux" in os.environ.get("PREFIX", "")
               or Path("/data/data/com.termux/files/usr").is_dir())
     if termux:
-        return "http://nitro-v15.tailbcc368.ts.net/hub"
+        return "http://100.121.100.103:5173"
     if sys.platform.startswith("linux"):
-        return "http://127.0.0.1:8091"
-    return "http://nitro-v15.tailbcc368.ts.net/hub"
+        return "http://127.0.0.1:5173"
+    return "http://100.121.100.103:5173"
+
+
+def _web_path() -> str:
+    """Caminho da rota house no base escolhido.
+
+    MEDIDO 02/12 no Vite 5173: /house = 404, /hub/house = 404 e
+    /legacy/api/house = 200.
+    """
+    return "/legacy/api/house"
 
 
 def cmd_web(doc: dict, args) -> int:
-    url = _web_base() + "/house"
+    url = _web_base() + _web_path()
     if args.id:
         by_id(doc, args.id)
         url += "#" + args.id

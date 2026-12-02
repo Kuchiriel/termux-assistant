@@ -9,7 +9,12 @@
 #   hub-token.sh --copy   -> copia o token pra area de transferencia
 #   hub-token.sh --open   -> URL + token prontos pra colar no navegador
 set -uo pipefail
-HOST_IP="${HUB_HOST:-${TA_LINUX_HOST6:-fd7a:115c:a1e0::7f01:64bd}}"
+# MEDIDO 02/12: a URL do hub era http://[fd7a:...:7f01:64bd]:8091/ - o
+# IPv6 do PROPRIO nitro-v15 (medido: 'tailscale serve' do host nao tem config
+# => o proxy /hub nao existe, e a porta 8091 esta MORTA desde a migracao para
+# o Vite 5173). A rota viva e' o Vite 5173 do host pela tailnet IPv4.
+HOST_IP="${HUB_HOST:-${TA_LINUX_HOST4:-100.121.100.103}}"
+HUB_PORT="${HUB_PORT:-5173}"
 REMOTE="${TA_LINUX_USER:-nixos}@$HOST_IP"
 TOK=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE" 'cat ~/.config/opencode/agent-hub.token' 2>/dev/null | tr -d '\r\n')
 if [ -z "$TOK" ]; then
@@ -17,10 +22,10 @@ if [ -z "$TOK" ]; then
   exit 1
 fi
 case "${1:-}" in
-  --url)  echo "http://[$HOST_IP]:8091/" ;;
+  --url)  echo "http://$HOST_IP:$HUB_PORT/" ;;
   --copy) printf '%s' "$TOK" | termux-clipboard-set 2>/dev/null && echo "(token copiado)" ;;
   --open)
-    echo "URL:   http://[$HOST_IP]:8091/"
+    echo "URL:   http://$HOST_IP:$HUB_PORT/"
     echo "TOKEN: $TOK"
     echo
     echo "No navegador: abra a URL, cole o token no campo 'token do hub' (canto superior), e o painel conecta."
