@@ -1,0 +1,217 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""audita-publicacao — classifica TODOS os pontos de publicacao da casa.
+
+Entrega da frente termux/IDLE-UTIL-guard-publicacao-universal.
+
+O BUS nao apaga: um post duplicado e' lixo permanente. A causa medida (03/12,
+3 vezes na casa) e' tratar FALHA DE PARSE como FALHA DE POST e reexecutar.
+Este script classifica cada ponto de publicacao em:
+
+  (i)   CONFIRMA  — confirma pelo ID que a publicacao entrou (padrao bus-post-safe)
+  (ii)  RISCO    — publica sem confirmar o id (pode duplicar se a verificacao falhar)
+  (iii) PADRAO   — usa o bus-post-safe (ou delega a ele)
+
+NUNCA publica nada, NUNCA altera script: e' leitura + classificacao.
+"""
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import os
+import re
+import sys
+
+HOME = os.path.expanduser("~")
+SCAN_DIRS = [
+    os.path.join(HOME, "bin"),
+    os.path.join(HOME, "ai-mesh/shared/scripts"),
+]
+OUT = os.path.join(HOME, "docs/auditoria-pontos-publicacao-2026-12-03.json")
+
+# sinais de que o script CONFIRMA o id depois de publicar.
+# MEDIDO 03/12: a 1a versao deste classificador usou a palavra 'confirm' como
+# sinal e deu 3 falsos positivos (fleet-relatorio/night-goal/night-shift casaram
+# 'confirmado' em TEXTO de relatorio, nao em codigo de verificacao) — e markou
+# o bus-post canonico como RISCO, sendo que ele IMPRIME a URL com o id (que e'
+# exatamente o que o bus-post-safe consome). Agora os sinais sao de CODIGO.
+CONFIRMA_SINAIS = [
+    re.compile(r"issues/comments/"),          # le/extrai o id do comentario
+    re.compile(r"issuecomment-"),
+    re.compile(r"comments/\$\{?[Ii][Dd]"),
+    re.compile(r"comments/\{?[Ii][Dd]"),
+    re.compile(r"bus-post-safe"),             # delega ao wrapper seguro
+    re.compile(r"gh api .*comments/\$"),      # consulta por id
+]
+# sinais de publicacao
+PUBLICA_SINAIS = [
+    re.compile(r"bus-post"),
+    re.compile(r"gh api .*issues/.*comments"),
+    re.compile(r"gh pr create"),
+    re.compile(r"git push"),
+]
+# o call de publicacao e o contexto de retry (medido: e' o que produz a
+# duplicata — nao o 'publica sem confirmar o id')
+CALL_BUS = re.compile(r"bus-post\b")
+RETRY = re.compile(r"(for |while |retry|repeat|tentativa|requeue|re-tent|attempt)", re.I)
+
+
+def looks_like_shell(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(2)
+    except Exception:
+        return False
+    if head.startswith(b"#!"):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                first = f.readline()
+            return "python" not in first.lower()
+        except Exception:
+            return False
+    # sem shebang: tenta python
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+        ast.parse(src)
+        return False
+    except Exception:
+        return True
+
+
+def classify(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except Exception:
+        return None
+    if not any(r.search(src) for r in PUBLICA_SINAIS):
+        return None
+    # So' publica no BUS (comentario) o que de fato chama bus-post ou a API
+    # de comentarios. 'git push' e' idempotente por conteudo e nao duplica
+    # comentario — nao entra na contagem de risco.
+    publica_bus = bool(re.search(r"bus-post\b", src)) or \
+        bool(re.search(r"gh api .*issues/.*comments", src))
+    so_push = not publica_bus and bool(re.search(r"git push", src))
+    usa_safe = "bus-post-safe" in src
+    # o bus-post CANONICO imprime a URL com o id: quem consome essa saida
+    # (grep no stdout / pipe para o bus-post-safe) tem o id em maos.
+    consume_id = bool(re.search(r"grep -o ['\"]?issues/comments", src)) or \
+        bool(re.search(r"grep -o.*issuecomment-", src)) or \
+        bool(re.search(r"bus-post-safe", src))
+
+    # --- O CRITERIO QUE REALMENTE MEDE O RISCO ---
+    # MEDIDO 03/12: o risco de DUPLICATA nao e' 'publica sem confirmar o id'
+    # (quase todo script faz 'bus-post ... >/dev/null 2>&1' e NAO repete).
+    # O risco real e': o post estar DENTRO de um laco/retry, onde uma falha
+    # de verificacao faz o script PUBLICAR DE NOVO. Foi assim que minhas
+    # 3 duplicatas aconteceram: eu reexecutei na mao, mas o mesmo caminho
+    # automatico existe em 16 scripts.
+    lines = src.splitlines()
+    em_loop = 0
+    for i, l in enumerate(lines):
+        if not CALL_BUS.search(l):
+            continue
+        st = l.strip()
+        if st.startswith("#") or "bus-post --who" in l or "bus-post --read" in l:
+            continue
+        ctx = "\n".join(lines[max(0, i - 13):i])
+        if RETRY.search(ctx):
+            em_loop += 1
+
+    if so_push:
+        estado = "PADRAO"
+        motivo = "publica por 'git push' (idempotente por conteudo; sem comentario no bus)"
+    elif usa_safe:
+        estado = "PADRAO"
+        motivo = "delega ao bus-post-safe (confirma o id)"
+    elif consume_id and em_loop == 0:
+        estado = "CONFIRMA"
+        motivo = "extrai o id do stdout do bus-post e verifica pelo id; sem post em laco"
+    elif em_loop > 0:
+        estado = "RISCO"
+        motivo = ("%d publicacao(oes) DENTRO de laco/retry: se a verificacao falhar, "
+                  "o script PUBLICA DE NOVO e o bus (que nao apaga) fica duplicado"
+                  % em_loop)
+    elif consume_id:
+        estado = "CONFIRMA"
+        motivo = "extrai o id do stdout do bus-post e verifica pelo id"
+    elif publica_bus:
+        estado = "RISCO"
+        motivo = ("publica no bus SEM confirmar o id e SEM estar em laco: "
+                  "risco de reexecucao manual (baixo, mas real)")
+    else:
+        estado = "PADRAO"
+        motivo = "nao publica comentario no bus"
+    return {
+        "arquivo": os.path.relpath(path, HOME),
+        "estado": estado,
+        "motivo": motivo,
+        "posts_em_laco": em_loop,
+        "bytes": os.path.getsize(path),
+        "linhas": src.count("\n") + 1,
+    }
+
+
+def main():
+    vistos = {}
+    for d in SCAN_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            p = os.path.join(d, fn)
+            if not os.path.isfile(p) or fn.endswith(".pyc"):
+                continue
+            if fn.endswith(".bak") or ".bak-" in fn:
+                continue
+            info = classify(p)
+            if not info:
+                continue
+            # o mesmo script pode existir em 2 diretorios: marca as 2 copias
+            key = os.path.basename(fn)
+            vistos.setdefault(key, []).append(info)
+
+    pontos = []
+    for key, copies in sorted(vistos.items()):
+        estados = {c["estado"] for c in copies}
+        pontos.append({
+            "script": key,
+            "copias": [c["arquivo"] for c in copies],
+            "n_copias": len(copies),
+            "estado": list(estados)[0] if len(estados) == 1 else "DIVERGENTE",
+            "motivo": copies[0]["motivo"],
+            "linhas": copies[0]["linhas"],
+        })
+
+    cont = {}
+    for p in pontos:
+        cont[p["estado"]] = cont.get(p["estado"], 0) + 1
+
+    rel = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": "termux",
+        "schema": 1,
+        "diretorios": SCAN_DIRS,
+        "total_scripts_que_publicam": len(pontos),
+        "por_estado": cont,
+        "pontos": pontos,
+        "garantias": {"publicados": 0, "alterados": 0, "apagados": 0,
+                      "nota": "auditoria read-only; nenhum script foi tocado"},
+        "criterio": {
+            "CONFIRMA": "extrai/consulta o id do comentario publicado (ou delega ao bus-post-safe)",
+            "RISCO": "publica sem confirmar o id — um reexecutar apos falha de verificacao duplica",
+            "PADRAO": "nao publica comentario no bus (git push) ou usa o bus-post-safe",
+        },
+    }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(rel, f, ensure_ascii=False, indent=1)
+    print(json.dumps({"out": OUT, "total": len(pontos), "por_estado": cont},
+                     ensure_ascii=False, indent=1))
+    for p in pontos:
+        print("  %-10s %-26s %s" % (p["estado"], p["script"], p["motivo"][:60]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
