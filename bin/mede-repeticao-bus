@@ -1,0 +1,143 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""mede-repeticao-bus — quantos posts praticamente identicos existem no bus.
+
+Entrega da frente termux/IDLE-UTIL-heartbeat-texto-repetido.
+
+O guard de 120 s que entrou no bus-post (03/12) protege a REPETICAO DE
+IMEDIATO (o chamador repete por duvida da resposta). Ele NAO protege um job
+PERIODICO: o heartbeat roda a cada 15 min e publica o mesmo texto.
+
+Este script conta, no bus inteiro (listagem PAGINADA), os grupos de posts
+cujo texto normalizado e' igual. Nao publica, nao altera nada.
+"""
+from __future__ import annotations
+
+import collections
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+REPO = "Kuchiriel/mt5"
+ISSUE = "159"
+OUT = os.path.expanduser("~/docs/bus-repeticao-medida-2026-12-03.json")
+
+# o que NAO distingue um post do seguinte (timestamp, pid, duracao)
+NOISE = [
+    re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}Z?"),
+    re.compile(r"\bPID\b[: ]*\d+", re.I),
+    re.compile(r"\b\d+(\.\d+)?\s?s\b"),
+    re.compile(r"\b\d+(\.\d+)?\s?ms\b"),
+    re.compile(r"\b\d{2,6}\s?B\b"),
+    re.compile(r"\b\d{2,6}\s?bytes?\b", re.I),
+    re.compile(r"\buptime\b[^\n,;]*", re.I),
+    re.compile(r"\b\d+(\.\d+)?\s?min\b", re.I),
+]
+
+
+def normalize(text):
+    """Reduz um post a sua 'forma': sem o que muda a cada execucao."""
+    t = text.lower()
+    # remove o envelope coord-json (tem ts e session) e fica so com o note
+    m = re.search(r"```coord-json\s*(\{.*?\})\s*```", t, re.S)
+    if m:
+        try:
+            d = json.loads(m.group(1))
+            t = str(d.get("note") or d.get("intent") or "")
+        except Exception:
+            t = m.group(1)
+    for r in NOISE:
+        t = r.sub(" ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def fetch_all():
+    """Todos os comentarios do issue, PAGINADOS (grep em pagina curta mente)."""
+    rows = []
+    page = 1
+    while True:
+        try:
+            p = subprocess.run(
+                ["gh", "api", "repos/%s/issues/%s/comments?per_page=100&page=%d" % (REPO, ISSUE, page)],
+                capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            break
+        if p.returncode != 0:
+            break
+        try:
+            batch = json.loads(p.stdout or "[]")
+        except Exception:
+            break
+        if not isinstance(batch, list) or not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+        if page > 30:   # limite de seguranca: 3000 comentarios
+            break
+    return rows
+
+
+def main():
+    rows = fetch_all()
+    grupos = collections.defaultdict(list)
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        body = str(r.get("body") or "")
+        n = normalize(body)
+        if len(n) < 30:
+            continue
+        # o campo 'user' pode ser dict OU string (depende do endpoint)
+        u = r.get("user")
+        login = u.get("login") if isinstance(u, dict) else str(u or "")
+        grupos[n].append((str(r.get("id") or ""), str(r.get("created_at") or ""), login))
+    repetidos = {k: v for k, v in grupos.items() if len(v) > 1}
+    # ordena pelo volume de repeticao
+    top = sorted(repetidos.items(), key=lambda kv: -len(kv[1]))
+    # conta o "ruido" do periodo recente (ultimas 24h)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    recentes = 0
+    for k, v in repetidos.items():
+        for _cid, ts, _login in v:
+            try:
+                when = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except Exception:
+                continue
+            if (now - when.astimezone(datetime.timezone.utc)).total_seconds() <= 86400:
+                recentes += 1
+    rel = {
+        "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": "termux",
+        "schema": 1,
+        "total_comentarios_lidos": len(rows),
+        "grupos_distintos": len(grupos),
+        "grupos_repetidos": len(repetidos),
+        "posts_em_grupos_repetidos": sum(len(v) for v in repetidos.values()),
+        "posts_repetidos_ultimas_24h": recentes,
+        "guard_atual": {"janela_s": 120,
+                        "cobre": "repeticao de imediato (o chamador repete por duvida)",
+                        "nao_cobre": "job periodico que republica o mesmo texto a cada 15-30 min"},
+        "top": [{"n_posts": len(v), "exemplo_id": v[0][0], "primeiro": v[0][1],
+                 "ultimo": v[-1][1], "login": v[0][2], "assinatura": k[:110]}
+                for k, v in top[:15]],
+        "garantias": {"publicados": 0, "alterados": 0, "apagados": 0},
+    }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(rel, f, ensure_ascii=False, indent=1)
+    print(json.dumps({k: rel[k] for k in
+                      ("total_comentarios_lidos", "grupos_distintos", "grupos_repetidos",
+                       "posts_em_grupos_repetidos", "posts_repetidos_ultimas_24h")},
+                     ensure_ascii=False, indent=1))
+    for t in rel["top"][:10]:
+        print("  %3d posts  %s  %s" % (t["n_posts"], t["login"], t["assinatura"][:64]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
