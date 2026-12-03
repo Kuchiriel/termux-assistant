@@ -1,0 +1,72 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# push-retry — push de 1 arquivo aditivo com reconciliacao de non-fast-forward.
+#
+# MEDIDO 03/12: a 'curva da noite' publica commits no origin/main a CADA
+# MINUTO, entao um push de worktree falha com non-fast-forward quase sempre.
+# Repetir 'git pull --rebase' no worktree e' perigoso (regra da casa: nunca
+# rebasear tree suja) e nao help: o conteudo e' aditivo e o conflito e' apenas
+# de PONTO DE PARTIDA.
+#
+# A solucao: reaplicar o patch aditivo sobre o origin/main NOVO, num worktree
+# novo, e tentar de novo. Se o origin move de novo, repete. O arquivo e'
+# sempre reescrito a partir do arquivo local de origem (fonte unica), entao
+# o resultado nao depende do que veio antes.
+#
+# uso: push-retry <worktree-base> <arquivo-relativo-no-repo> <arquivo-fonte-local> <msg-commit>
+set -uo pipefail
+export PATH="$HOME/bin:$PATH"
+
+MESH="${AI_MESH_DIR:-$HOME/ai-mesh}"
+# MEDIDO 03/12: com 'set -u', desreferenciar $1 antes de checar a contagem
+# quebrava o script com 'unbound variable' em vez de mostrar o uso. Agora os
+# argumentos sao lidos com o default vazio e validados depois.
+WT="${1:-}"; REL="${2:-}"; SRC="${3:-}"; MSG="${4:-}"
+MAX="${PUSH_RETRY_MAX:-8}"
+USER_NAME="Kuchiriel"
+USER_EMAIL="matheus.almeida211094@gmail.com"
+
+if [ -z "$WT" ] || [ -z "$REL" ] || [ -z "$SRC" ] || [ -z "$MSG" ]; then
+  echo "uso: push-retry <worktree-base> <rel-path> <fonte-local> <msg>" >&2
+  exit 2
+fi
+[ -f "$SRC" ] || { echo "fonte ausente: $SRC" >&2; exit 2; }
+[ -d "$MESH/.git" ] || { echo "sem clone em $MESH" >&2; exit 1; }
+
+for attempt in $(seq 1 "$MAX"); do
+  if ! timeout 120 git -C "$MESH" fetch -q origin main; then
+    echo "FALHA no fetch (tentativa $attempt)"
+    exit 1
+  fi
+  head=$(git -C "$MESH" rev-parse origin/main)
+  cand="$WT-retry-${head:0:12}-$(date +%s)-$$-$attempt"
+  if ! git -C "$MESH" worktree add --detach "$cand" "$head" >/dev/null 2>&1; then
+    echo "FALHA ao criar worktree de retry (tentativa $attempt)"
+    exit 1
+  fi
+  mkdir -p "$cand/$(dirname "$REL")"
+  cp "$SRC" "$cand/$REL"
+  if ! git -C "$cand" add -- "$REL"; then
+    echo "FALHA no git add (tentativa $attempt)"
+    exit 1
+  fi
+  if git -C "$cand" diff --cached --quiet -- "$REL"; then
+    echo "RECONCILADO: o arquivo ja esta identico no origin/main — nada a fazer"
+    git -C "$MESH" worktree remove "$cand" --force >/dev/null 2>&1
+    exit 0
+  fi
+  if ! git -C "$cand" -c user.name="$USER_NAME" -c user.email="$USER_EMAIL" \
+      commit -q -m "$MSG" -- "$REL"; then
+    echo "FALHA no commit (tentativa $attempt)"
+    exit 1
+  fi
+  if timeout 180 git -C "$cand" push -q origin HEAD:main; then
+    echo "PUSH OK: $(git -C "$cand" rev-parse --short HEAD) (tentativa $attempt)"
+    git -C "$MESH" worktree remove "$cand" --force >/dev/null 2>&1
+    exit 0
+  fi
+  git -C "$MESH" worktree remove "$cand" --force >/dev/null 2>&1
+  echo "tentativa $attempt: non-fast-forward, reconciliando sobre o origin/main novo"
+done
+
+echo "FALHA: nao foi possivel publicar apos $MAX tentativas (o conteudo esta preservado em $SRC)"
+exit 1
