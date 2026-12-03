@@ -1,0 +1,256 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""audita-planos — auditoria de COERENCIA dos planos phone-fs (03/12/2026).
+
+Entrega o que a fila do dono nao mostra: para cada plano ja cancelado ou
+executado, o status bate com a EVIDENCIA no disco?
+
+3 classes medidas:
+  (a) executado-sem-efeito: status=executado mas o manifesto tem 0 linhas
+      MOVED — o bug que o guard rc=3 agora impede de repetir.
+  (b) cancelado-revivido: status=cancelado mas o alvo EXISTE de novo (o
+      plano cancelado virou valido e precisa de reavaliacao).
+  (c) proposto-multiplo: status=proposto cujo padrao casa >1 arquivo (risco
+      de mover coisa demais).
+
+NUNCA move, copia, apaga ou EDITA plano algum. Leitura pura + 1 JSON novo.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import sys
+
+HOME = os.path.expanduser("~")
+PLANS = os.path.join(HOME, "docs/planos")
+DOCS = os.path.join(HOME, "docs")
+OUT = os.path.join(HOME, "docs/planos/auditoria-coerencia-planos-2026-12-03.json")
+
+# Raizes do phone-fs (espelha o READ_ROOTS do tool).
+READ_ROOTS = [
+    os.path.join(HOME, "storage/shared"),
+    os.path.join(HOME, "media"),
+    os.path.join(HOME, "docs"),
+    os.path.join(HOME, "archive"),
+    os.path.join(HOME, "projects"),
+    os.path.join(HOME, "ai-mesh"),
+    "/storage/6E7C-8AB3",
+]
+SKIP_DIR_PARTS = ["com.whatsapp", "databases", "backups", "keystore", ".ssh", ".gnupg"]
+
+
+def load_plans():
+    out = []
+    if not os.path.isdir(PLANS):
+        return out
+    for fn in sorted(os.listdir(PLANS)):
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(PLANS, fn)
+        # O proprio JSON de auditoria mora aqui: nao e' um plano.
+        if path == os.path.abspath(OUT):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                p = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        p["_path"] = path
+        out.append(p)
+    return out
+
+
+def manifest_of(plan_id):
+    """(caminho, linhas MOVED, linhas SKIPPED) do manifesto do plano."""
+    for name in ("quarentena-phonefs-%s.txt" % plan_id,
+                 "movimento-phonefs-%s.txt" % plan_id):
+        path = os.path.join(DOCS, name)
+        if not os.path.isfile(path):
+            continue
+        moved = skipped = 0
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("MOVED\t"):
+                    moved += 1
+                elif line.startswith("SKIPPED\t"):
+                    skipped += 1
+        return path, moved, skipped
+    return None, 0, 0
+
+
+def walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames
+                       if d not in ("data", "obb")
+                       and not d.startswith(".")
+                       and not any(s.lower() in d.lower() for s in SKIP_DIR_PARTS)]
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            low = full.lower()
+            if any(s.lower() in low for s in SKIP_DIR_PARTS):
+                continue
+            yield full
+
+
+def build_snapshot():
+    """Todos os arquivos visiveis nas raizes do phone-fs (1 walk)."""
+    snap = set()
+    for r in READ_ROOTS:
+        if not os.path.isdir(r):
+            continue
+        for full in walk(r):
+            snap.add(os.path.realpath(full))
+    return snap
+
+
+def plan_targets(plan):
+    """Alvos concretos de um plano: (origens, tem_padrao, match)."""
+    srcs = []
+    for it in plan.get("itens") or []:
+        if isinstance(it, dict):
+            de = str(it.get("de") or "")
+            if de:
+                srcs.append(os.path.realpath(os.path.expanduser(de)))
+    return srcs
+
+
+def match_name(name, pat):
+    import fnmatch
+    if not pat:
+        return False
+    low_n, low_p = name.lower(), pat.lower()
+    if fnmatch.fnmatch(low_n, low_p):
+        return True
+    if any(c in pat for c in "*?["):
+        core = pat.strip("*").lstrip(".")
+        return bool(core and core.lower() in low_n)
+    return low_p in low_n
+
+
+def count_matches(plan, snap):
+    """Quantos arquivos casam o padrao do plano (so para status=proposto)."""
+    pat = str(plan.get("match") or "")
+    if not pat:
+        return 0, []
+    hits = []
+    for real in snap:
+        base = os.path.basename(real)
+        if match_name(base, pat):
+            hits.append(real)
+            continue
+        if pat.startswith("/") and real.endswith(pat.lstrip("/")):
+            hits.append(real)
+    return len(hits), hits[:5]
+
+
+def main():
+    plans = load_plans()
+    snap = build_snapshot()
+    classes = {"executado_sem_efeito": [], "cancelado_revivido": [],
+               "proposto_multiplo": []}
+    contagem = {}
+    for p in plans:
+        st = str(p.get("status") or "?")
+        contagem[st] = contagem.get(st, 0) + 1
+        pid = p.get("id") or "?"
+        man, moved, skipped = manifest_of(pid)
+        srcs = plan_targets(p)
+
+        if st == "executado":
+            if moved == 0:
+                classes["executado_sem_efeito"].append({
+                    "id": pid, "acao": p.get("acao"), "autor": p.get("author"),
+                    "manifesto": man, "movidos_no_manifesto": 0,
+                    "motivo": "status=executado mas manifesto com 0 linhas MOVED",
+                })
+        elif st == "cancelado":
+            # cancelado-revivido: o plano foi cancelado PORQUE o alvo nao
+            # existia, e o alvo EXISTE DE NOVO -> precisa de reavaliacao.
+            # MEDIDO 03/12: sem este filtro a classe dava 1 falso positivo
+            # (o 9cf5 foi cancelado como SUPERSEDIDO — la os alvos nunca
+            # foram movidos porque o plano nunca foi aplicado, entao "existe"
+            # e' o estado NORMAL, nao um revival).
+            motivo = str(p.get("cancel_reason") or "").lower()
+            cancelado_por_alvo_ausente = ("alvo inexistente" in motivo
+                                          or "inexistente" in motivo
+                                          or "nao existe" in motivo)
+            revived = []
+            if cancelado_por_alvo_ausente:
+                for it in p.get("itens") or []:
+                    if not isinstance(it, dict):
+                        continue
+                    de = str(it.get("de") or "")
+                    if de and os.path.exists(os.path.expanduser(de)):
+                        revived.append(de)
+                match = str(p.get("match") or "")
+                if match and not match.startswith("/") and not any(c in match for c in "*?["):
+                    for real in snap:
+                        if match_name(os.path.basename(real), match):
+                            revived.append(real)
+            if revived:
+                classes["cancelado_revivido"].append({
+                    "id": pid, "acao": p.get("acao"), "autor": p.get("author"),
+                    "alvos_revividos": sorted(set(revived))[:10],
+                    "n_revividos": len(set(revived)),
+                    "cancel_reason": p.get("cancel_reason"),
+                    "motivo": "cancelado por alvo ausente e o alvo existe de novo; "
+                              "precisa de reavaliacao",
+                })
+        elif st == "proposto":
+            if p.get("acao") == "moves":
+                # multiplo = mais de 1 item; mede quantos ainda existem.
+                # MEDIDO 03/12: o ce95 tem 4 itens e TODOS existem, mas o
+                # escopo dele ja foi revisado (taxonomia TIPO/DATA) — a classe
+                # e' "reverificar escopo", nao "movido demais".
+                if len(srcs) > 1:
+                    classes["proposto_multiplo"].append({
+                        "id": pid, "acao": p.get("acao"), "autor": p.get("author"),
+                        "n_itens": len(srcs), "itens_que_existem": sum(
+                            1 for s in srcs if os.path.exists(s)),
+                        "motivo": "plano 'moves' com mais de 1 item (reverificar escopo)",
+                    })
+            else:
+                n, hits = count_matches(p, snap)
+                if n > 1:
+                    classes["proposto_multiplo"].append({
+                        "id": pid, "acao": p.get("acao"), "autor": p.get("author"),
+                        "n_casamentos": n,
+                        "exemplos": hits,
+                        "motivo": "padrao casa %d arquivos (risco de mover demais)" % n,
+                    })
+
+    relatorio = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": "termux",
+        "schema": 1,
+        "total_planos": len(plans),
+        "por_status": contagem,
+        "arquivos_visiveis_phone_fs": len(snap),
+        "classes": classes,
+        "totais": {k: len(v) for k, v in classes.items()},
+        "garantias": {
+            "movidos": 0, "copiados": 0, "apagados": 0, "planos_editados": 0,
+            "nota": "auditoria read-only; nenhum plano foi tocado",
+        },
+        "privacy": {"paths_publicos": False,
+                    "nota": "os caminhos ficam no JSON local; so contagens vao ao bus"},
+    }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(relatorio, f, ensure_ascii=False, indent=1)
+    print(json.dumps({
+        "out": OUT,
+        "total_planos": len(plans),
+        "por_status": contagem,
+        "totais": relatorio["totais"],
+    }, ensure_ascii=False, indent=1))
+    for k, v in classes.items():
+        for item in v:
+            print("  %-28s %-22s %s" % (item["id"], k, item.get("motivo", "")[:70]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
