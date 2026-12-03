@@ -672,6 +672,78 @@ def cmd_restore(a):
     return 0
 
 
+# ---------- VIABILIDADE DE PLANO (MEDIDO 03/12/2026) ----------
+# A fila do dono mostrava 20 propostas, mas 18 eram IMPOSSIVEIS: o alvo nao
+# existe mais (ou nem esta dentro das raizes allowlist do phone-fs). Aplicar
+# um plano assim marca o plano "executado" com 0 movidos e grava um manifesto
+# VAZIO -- foi o que aconteceu com plan-20261128-111528-4ffe, medido: o
+# manifesto tem 179 bytes e zero linhas MOVED. A fila mentia.
+# Estas funcoes classificam o plano SEM mover, copiar ou apagar NADA.
+
+
+def _classificar_plano(plan, scan=False, cache=None):
+    """Classifica um plano proposto como vivel/impossivel/indeterminado.
+
+    NUNCA move, copia ou apaga nada: so le o disco para saber se o alvo ainda
+    existe. Devolve {"estado", "motivo", ...}.
+    """
+    status = str(plan.get("status") or "")
+    if status != "proposto":
+        return {"estado": "nao-pendente", "motivo": "status=%s" % status}
+    acao = str(plan.get("acao") or "")
+    if acao == "moves":
+        itens = [it for it in (plan.get("itens") or []) if isinstance(it, dict)]
+        if not itens:
+            return {"estado": "indeterminado", "motivo": "plano 'moves' sem itens"}
+        vivos = 0
+        for it in itens:
+            de = str(it.get("de") or "")
+            if de and os.path.exists(os.path.expanduser(de)):
+                vivos += 1
+        if vivos == 0:
+            return {"estado": "impossivel",
+                    "motivo": "nenhum dos %d alvos do plano existe mais" % len(itens),
+                    "alvos_vivos": 0, "alvos_total": len(itens)}
+        if vivos < len(itens):
+            return {"estado": "vivel",
+                    "motivo": "%d de %d alvos existem (parcial)" % (vivos, len(itens)),
+                    "alvos_vivos": vivos, "alvos_total": len(itens)}
+        return {"estado": "vivel", "motivo": "%d alvos existem" % len(itens),
+                "alvos_vivos": vivos, "alvos_total": len(itens)}
+
+    # acao por casamento de nome (quarantine/move)
+    roots = resolve_roots(plan.get("root"))
+    if not roots:
+        return {"estado": "impossivel",
+                "motivo": "root '%s' fora das raizes permitidas" % (plan.get("root") or "")}
+    pat = str(plan.get("match") or "")
+    if not pat:
+        return {"estado": "impossivel", "motivo": "plano sem padrao de casamento"}
+    if pat.startswith("/") and not any(c in pat for c in "*?["):
+        # padrao absoluto: match_path so casa o caminho EXATO (o nome e relativo
+        # a raiz e o padrao e absoluto, entao nao ha como casar por basename).
+        if os.path.exists(pat):
+            return {"estado": "vivel", "motivo": "alvo existe"}
+        return {"estado": "impossivel", "motivo": "alvo inexistente: %s" % pat}
+    if not scan:
+        return {"estado": "indeterminado",
+                "motivo": "padrao relativo/glob: exige --scan para casar no disco"}
+    if cache is None:
+        cache = {}
+    n = 0
+    for r, sub in roots:
+        base = os.path.join(r, sub) if sub else r
+        if base not in cache:
+            cache[base] = list(walk(base))
+        for f in cache[base]:
+            if match_path(f["path"], r, pat):
+                n += 1
+    if n == 0:
+        return {"estado": "impossivel",
+                "motivo": "nenhum arquivo casa o padrao '%s'" % pat}
+    return {"estado": "vivel", "motivo": "%d arquivo(s) casam o padrao" % n}
+
+
 def cmd_plans(a):
     if not os.path.isdir(PLANS):
         print("[]")
@@ -685,11 +757,127 @@ def cmd_plans(a):
                 ps.append(json.load(f))
         except Exception:
             pass
+    scan = bool(getattr(a, "scan", False))
+    cache = {}
+    for p in ps:
+        try:
+            p["viabilidade"] = _classificar_plano(p, scan=scan, cache=cache)
+        except Exception as exc:
+            p["viabilidade"] = {"estado": "indeterminado",
+                                "motivo": "erro ao classificar: %s" % type(exc).__name__}
+    if getattr(a, "obsoleto", False):
+        ps = [p for p in ps if p["viabilidade"]["estado"] == "impossivel"]
+    if getattr(a, "self_test", False):
+        return _plans_self_test()
     if a.json:
         print(json.dumps(ps, ensure_ascii=False, indent=1))
     else:
         for p in ps:
-            print("  %-28s %-10s %-9s %s" % (p["id"], p["status"], p["acao"], p["match"]))
+            v = p.get("viabilidade") or {}
+            print("  %-28s %-10s %-9s %-13s %s" % (
+                p["id"], p["status"], p["acao"], v.get("estado", "?"), p["match"]))
+    return 0
+
+
+def _plans_self_test():
+    """Fixture sintetica: classifica planos sem tocar no disco do dono."""
+    tmp = tempfile.mkdtemp(dir=os.path.join(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"), "tmp"))
+    existe = os.path.join(tmp, "existe.txt")
+    with open(existe, "w") as fh:
+        fh.write("x")
+    ausente = os.path.join(tmp, "ausente.txt")
+    cases = [
+        ({"status": "proposto", "acao": "moves", "itens": [{"de": ausente}]},
+         "impossivel"),
+        ({"status": "proposto", "acao": "moves",
+          "itens": [{"de": existe}, {"de": ausente}]}, "vivel"),
+        ({"status": "proposto", "acao": "moves", "itens": [{"de": existe}]}, "vivel"),
+        ({"status": "proposto", "acao": "quarantine", "root": "todo",
+          "match": ausente}, "impossivel"),
+        ({"status": "proposto", "acao": "quarantine",
+          "root": os.path.join(tmp, "raiz-fora"), "match": "*.txt"}, "impossivel"),
+        ({"status": "proposto", "acao": "quarantine", "root": "todo",
+          "match": "*.txt"}, "indeterminado"),
+        ({"status": "executado", "acao": "moves", "itens": [{"de": ausente}]},
+         "nao-pendente"),
+    ]
+    fails = []
+    for plan, esperado in cases:
+        got = _classificar_plano(plan)["estado"]
+        if got != esperado:
+            fails.append("%s -> %r esperado %r" % (plan.get("acao"), got, esperado))
+    try:
+        os.remove(existe)
+        os.rmdir(tmp)
+    except Exception:
+        pass
+    if fails:
+        print("phone-fs plans --self-test: FAIL: " + "; ".join(fails), file=sys.stderr)
+        return 1
+    print("phone-fs plans --self-test: OK (7 fixtures: moves morto/partial/vivo, "
+          "alvo absoluto, root fora, glob sem --scan, status nao-pendente)")
+    return 0
+
+
+def cmd_prune_obsoleto(a):
+    """Cancela planos PROPOSTOS cujo alvo ja nao existe mais. NUNCA move/apaga.
+
+    MEDIDO 03/12: a fila mostrava 20 propostas do dono, mas 18 eram IMPOSSIVEIS
+    (alvo removido do disco ou root fora das raizes). Aplicar uma delas marca o
+    plano 'executado' com 0 movidos e grava um manifesto VAZIO -- o registro
+    mente que houve organizacao. Este comando mede cada plano e cancela SO os
+    comprovadamente impossiveis (dry-run por padrao; --yes aplica).
+
+    Cancelar nao move, nao copia e nao apaga NADA: so muda o status do JSON do
+    plano e registra o motivo. O arquivo de plano continua no disco.
+    """
+    if not os.path.isdir(PLANS):
+        print(json.dumps({"cancelados": 0, "planos": []}, ensure_ascii=False))
+        return 0
+    scan = bool(getattr(a, "scan", False))
+    cache = {}
+    impossiveis = []
+    for fn in sorted(os.listdir(PLANS)):
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(PLANS, fn)
+        try:
+            with open(path) as f:
+                plan = json.load(f)
+        except Exception:
+            continue
+        if str(plan.get("status") or "") != "proposto":
+            continue
+        try:
+            info = _classificar_plano(plan, scan=scan, cache=cache)
+        except Exception as exc:
+            info = {"estado": "indeterminado", "motivo": type(exc).__name__}
+        if info.get("estado") != "impossivel":
+            continue
+        impossiveis.append((path, plan, info))
+
+    if not a.yes:
+        print(json.dumps({
+            "dry_run": True,
+            "impossiveis": len(impossiveis),
+            "planos": [{"id": p.get("id"), "autor": p.get("author"),
+                        "acao": p.get("acao"), "motivo": i.get("motivo")}
+                       for _, p, i in impossiveis],
+        }, ensure_ascii=False, indent=1))
+        return 0
+
+    cancelados = []
+    for path, plan, info in impossiveis:
+        motivo = "alvo inexistente (medido 03/12): %s" % (info.get("motivo") or "")
+        plan["status"] = "cancelado"
+        plan["cancelled_at"] = now_iso()
+        plan["cancel_reason"] = motivo
+        plan["cancel_autor"] = a.autor or "phone-fs prune-obsoleto"
+        write_json_atomic(path, plan)
+        log_call("prune-obsoleto", plan.get("id", "?"), "ok", motivo[:180])
+        cancelados.append({"id": plan.get("id"), "motivo": motivo})
+    print(json.dumps({"cancelados": len(cancelados), "movidos": 0, "apagados": 0,
+                      "planos": cancelados}, ensure_ascii=False, indent=1))
     return 0
 
 
@@ -754,6 +942,21 @@ def cmd_apply(a):
         return 0
     man = os.path.join(HOME, "docs", "quarentena-phonefs-%s.txt" % a.plan_id)
     os.makedirs(os.path.dirname(man), exist_ok=True)
+    # MEDIDO 03/12: com 0 movidos o plano era marcado 'executado' e o manifesto
+    # ficava VAZIO (179 bytes, zero linhas MOVED) -- o registro dizia que houve
+    # organizacao quando nada aconteceu. Agora um apply que nao move NADA nao
+    # marca o plano como executado: devolve erro 3 e deixa o plano como esta.
+    if not moved:
+        plan["status"] = "proposto"
+        plan["ultimo_apply"] = {"ts": now_iso(), "movidos": 0, "pulados": len(skipped),
+                                "motivo": "nenhum alvo casou o padrao; plano NAO marcado como executado"}
+        write_json_atomic(path, plan)
+        log_call("apply", plan.get("id", "?"), "error", "0 movidos; plano mantido como proposto")
+        print(json.dumps({"erro": "nenhum alvo casou o padrao; nada foi movido",
+                          "plan": plan.get("id"), "movidos": 0, "pulados": len(skipped),
+                          "status": "proposto (nao marcado como executado)"},
+                         ensure_ascii=False, indent=1), file=sys.stderr)
+        return 3
     with open(man, "w") as f:
         f.write("# phone-fs apply %s — %s\n" % (a.plan_id, now_iso()))
         f.write("# reversivel: mova de volta de %s\n\n" % qdir)
@@ -819,6 +1022,19 @@ def apply_moves(plan, a):
 
     man = os.path.join(HOME, "docs", "movimento-phonefs-%s.txt" % plan.get("id"))
     os.makedirs(os.path.dirname(man), exist_ok=True)
+    # MEDIDO 03/12: mesmo guard do ramo 'quarantine' -- 0 movidos nao marca o
+    # plano como executado (a manifesto vazia mentia que houve organizacao).
+    if not executados:
+        plan["status"] = "proposto"
+        plan["ultimo_apply"] = {"ts": now_iso(), "movidos": 0, "pulados": len(skipped),
+                                "motivo": "nenhum item aplicavel; plano NAO marcado como executado"}
+        write_json_atomic(os.path.join(PLANS, plan["id"] + ".json"), plan)
+        log_call("apply", plan.get("id", "?"), "error", "0 movidos; plano mantido como proposto")
+        print(json.dumps({"erro": "nenhum item do plano e aplicavel; nada foi movido",
+                          "plan": plan.get("id"), "movidos": 0, "pulados": len(skipped),
+                          "status": "proposto (nao marcado como executado)"},
+                         ensure_ascii=False, indent=1), file=sys.stderr)
+        return 3
     with open(man, "w") as f:
         f.write("# phone-fs apply (mapa) %s — %s\n" % (plan.get("id"), now_iso()))
         f.write("# reversivel: mova cada arquivo de volta da coluna 'para' para a coluna 'de'\n")
@@ -1260,7 +1476,8 @@ def main():
     p = sub.add_parser("stat"); p.add_argument("path"); p.set_defaults(fn=cmd_stat)
     p = sub.add_parser("cat"); p.add_argument("path"); p.add_argument("--max", type=int, default=MAX_READ); p.set_defaults(fn=cmd_cat)
     p = sub.add_parser("propose"); p.add_argument("acao", choices=["move", "quarantine", "moves"]); p.add_argument("--match"); p.add_argument("--root"); p.add_argument("--to"); p.add_argument("--note"); p.add_argument("--author"); p.add_argument("--from-list"); p.set_defaults(fn=cmd_propose)
-    p = sub.add_parser("plans"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_plans)
+    p = sub.add_parser("plans"); p.add_argument("--json", action="store_true"); p.add_argument("--obsoleto", action="store_true", help="so planos propostos comprovadamente impossiveis (alvo inexistente)"); p.add_argument("--scan", action="store_true", help="casa padroes relativo/glob no disco (lento)"); p.add_argument("--self-test", action="store_true", help="testa a classificacao de viabilidade com fixtures"); p.set_defaults(fn=cmd_plans)
+    p = sub.add_parser("prune-obsoleto"); p.add_argument("--yes", action="store_true", help="aplica o cancelamento (sem --yes so mostra o dry-run)"); p.add_argument("--scan", action="store_true"); p.add_argument("--autor", default=""); p.set_defaults(fn=cmd_prune_obsoleto)
     p = sub.add_parser("apply"); p.add_argument("plan_id"); p.add_argument("--yes", action="store_true"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(fn=cmd_apply)
     p = sub.add_parser("cancel"); p.add_argument("plan_id"); p.add_argument("--reason", required=True); p.set_defaults(fn=cmd_cancel)
     p = sub.add_parser("restore"); p.add_argument("plan_id"); p.add_argument("--yes", action="store_true"); p.add_argument("--dry-run", action="store_true"); p.set_defaults(fn=cmd_restore)

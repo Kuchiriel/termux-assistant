@@ -139,8 +139,32 @@ if [[ -f "$HOME/.local/state/memory-termux-auto-wake-hook.txt" ]]; then
 else warn "auto-wake: hook NAO registrado"; fi
 aw=$(timeout 20 "$HOME/bin/auto-wake" status 2>/dev/null | head -1)
 printf '  auto-wake: %s\n' "${aw:-?}"
-pl=$(timeout 30 "$HOME/bin/phone-fs" plans 2>/dev/null | grep -c proposto)
-[[ "${pl:-0}" -gt 0 ]] && warn "phone-fs: $pl proposta(s) aguardando revisao do dono" || ok "phone-fs: nenhuma proposta pendente"
+# MEDIDO 03/12: a contagem crua ('grep -c proposto') dizia 20 propostas do dono,
+# mas 18 eram IMPOSSIVEIS (alvo removido do disco ou root fora das raizes):
+# aplicar uma delas marcava o plano 'executado' com 0 movidos e gravava um
+# manifesto vazio. Agora o oc-doctor separa as duas: quantas o dono precisa
+# realmente revisar vs. quantas sao lixo (alvo inexistente).
+pl_json=$(timeout 60 "$HOME/bin/phone-fs" plans --json 2>/dev/null)
+pl_tot=$(printf '%s' "$pl_json" | python3 -c 'import json,sys
+try: ps=json.load(sys.stdin)
+except Exception: print(""); raise SystemExit
+print(sum(1 for p in ps if p.get("status")=="proposto"))' 2>/dev/null)
+pl_real=$(printf '%s' "$pl_json" | python3 -c 'import json,sys
+try: ps=json.load(sys.stdin)
+except Exception: print(""); raise SystemExit
+print(sum(1 for p in ps if p.get("status")=="proposto" and (p.get("viabilidade") or {}).get("estado")=="vivel"))' 2>/dev/null)
+pl_lixo=$(printf '%s' "$pl_json" | python3 -c 'import json,sys
+try: ps=json.load(sys.stdin)
+except Exception: print(""); raise SystemExit
+print(sum(1 for p in ps if p.get("status")=="proposto" and (p.get("viabilidade") or {}).get("estado")=="impossivel"))' 2>/dev/null)
+pl_tot=${pl_tot:-0}; pl_real=${pl_real:-0}; pl_lixo=${pl_lixo:-0}
+if [[ "${pl_real:-0}" -gt 0 ]]; then
+  warn "phone-fs: ${pl_real} proposta(s) real(is) aguardando revisao do dono (${pl_tot} proposta(s) no total, ${pl_lixo} impossivel(is) por alvo inexistente)"
+elif [[ "${pl_lixo:-0}" -gt 0 ]]; then
+  warn "phone-fs: ${pl_lixo} proposta(s) impossivel(is) por alvo inexistente (0 real(is) — 'phone-fs prune-obsoleto --yes' limpa a fila)"
+else
+  ok "phone-fs: nenhuma proposta pendente"
+fi
 ram=$(free -m | awk 'NR==2{print $7}')
 [[ "${ram:-0}" -lt 800 ]] && warn "RAM: ${ram} MB disponiveis (celular trava com swap cheia)" || ok "RAM: ${ram} MB disponiveis"
 sw=$(free -m | awk 'NR==3{print $3}')
