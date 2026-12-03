@@ -141,13 +141,31 @@ def main():
     got = mod._find_recent_comment("mesmo texto", "B", "msg", 0)
     check("caso 7 janela 0 desliga", got, None)
 
+    # caso 8: a ativacao por AGENTE (BUS_DEDUP_FORM_AGENTS)
+    # MEDIDO 03/12: o ruido de repeticao periodica vem de AGENTES (o nudge e'
+    # 100% do auditor-termux-codegen), nao de jobs — entao a ativacao e' por
+    # agente. Este caso prova que so o agente LISTADO liga.
+    os.environ.pop("BUS_DEDUP_FORM_AGENTS", None)
+    os.environ.pop("BUS_DEDUP_BY_FORM", None)
+    mod.AGENT = "auditor-termux-codegen"
+    check("caso 8a sem lista: nao liga", mod._dedup_by_form_enabled(), False)
+    os.environ["BUS_DEDUP_FORM_AGENTS"] = "outro,auditor-termux-codegen"
+    check("caso 8b agente na lista: liga", mod._dedup_by_form_enabled(), True)
+    os.environ["BUS_DEDUP_FORM_AGENTS"] = "outro-agente"
+    check("caso 8c agente fora da lista: nao liga", mod._dedup_by_form_enabled(), False)
+    os.environ["BUS_DEDUP_FORM_AGENTS"] = "todos"
+    check("caso 8d 'todos' liga para qualquer um", mod._dedup_by_form_enabled(), True)
+    os.environ.pop("BUS_DEDUP_FORM_AGENTS", None)
+    mod.AGENT = "A"
+
     if FALSO:
         print("testa-bus-post-guard: FAIL: " + "; ".join(FALSO), file=sys.stderr)
         return 1
-    print("testa-bus-post-guard: OK (7 casos: forma ignora contador de horas | "
+    print("testa-bus-post-guard: OK (11 casos: forma ignora contador de horas | "
           "forma PRESERVA sessionID | mesmo-texto bloqueia | to/kind/agent "
           "diferentes NAO bloqueiam | modo-forma bloqueia | sessionID "
-          "diferente NAO bloqueia | janela 0 desliga — sem publicar nada)")
+          "diferente NAO bloqueia | janela 0 desliga | ativacao por AGENTE "
+          "(4 casos) — sem publicar nada)")
     return 0
 
 

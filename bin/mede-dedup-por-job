@@ -1,0 +1,177 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""mede-dedup-por-job — quantos posts cada job publica e quantos a chave
+(to+agent+forma) bloquearia em CADA UM.
+
+Entrega da frente termux/IDLE-UTIL-ativar-dedup-por-forma-2jobs.
+
+Read-only: nada publicado, nada alterado.
+"""
+from __future__ import annotations
+
+import collections
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+REPO = "Kuchiriel/mt5"
+ISSUE = "159"
+OUT = os.path.expanduser("~/docs/bus-dedup-por-job-2026-12-03.json")
+
+# assinatura de cada job: o prefixo estavel do texto que ele publica
+JOBS = {
+    "night-shift": "night-shift no celular",
+    "poller-kaggle": "poller ",
+    "job-kaggle-erro": "job ",
+    "nudge-tatu": "nudge backtests mt5",
+    "heartbeat": "heartbeat",
+    "wake-monitor": "wake-monitor",
+    "route-watch": "route-watch",
+    "fleet-doctor": "fleet-doctor",
+    "guard-audit": "guard-audit",
+    "backlog-nudge": "backlog",
+    "windows-nudge": "nudge backtests",
+    "lane-notify": "mudanca de lane/arquivo",
+    "host-services": "host linux",
+}
+
+
+def normalize(text):
+    """A forma do post: o que NAO muda entre execucoes (espelha bus-post)."""
+    t = str(text or "").lower()
+    t = re.sub(r"faz\s*\d+\s*h", "faz Nh", t)
+    t = re.sub(r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}z?", " ", t)
+    t = re.sub(r"\bpid\b[: ]*\d+", " ", t)
+    t = re.sub(r"\b\d+(\.\d+)?\s?s\b", " ", t)
+    t = re.sub(r"\b\d+(\.\d+)?\s?ms\b", " ", t)
+    t = re.sub(r"\b\d{2,9}\s?b\b", " ", t)
+    t = re.sub(r"\buptime\b[^\n,;]*", " ", t)
+    t = re.sub(r"\b\d+(\.\d+)?\s?min\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def fetch_all():
+    rows = []
+    page = 1
+    while True:
+        try:
+            p = subprocess.run(
+                ["gh", "api", "repos/%s/issues/%s/comments?per_page=100&page=%d" % (REPO, ISSUE, page)],
+                capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            break
+        if p.returncode != 0:
+            break
+        try:
+            batch = json.loads(p.stdout or "[]")
+        except Exception:
+            break
+        if not isinstance(batch, list) or not batch:
+            break
+        rows.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+        if page > 30:
+            break
+    return rows
+
+
+def parse(body):
+    mm = re.search(r"```coord-json\s*(\{.*?\})\s*```", body, re.S)
+    if not mm:
+        return None
+    try:
+        return json.loads(mm.group(1))
+    except Exception:
+        return None
+
+
+def main():
+    rows = fetch_all()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    por_job = collections.defaultdict(list)
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        d = parse(str(r.get("body") or ""))
+        if not d:
+            continue
+        note = str(d.get("note") or "")
+        if not note:
+            continue
+        low = note.lower()
+        job = None
+        for nome, sig in JOBS.items():
+            if sig in low:
+                job = nome
+                break
+        if job is None:
+            job = "(outros)"
+        ts = str(d.get("ts") or r.get("created_at") or "")
+        try:
+            when = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            age_h = (now - when.astimezone(datetime.timezone.utc)).total_seconds() / 3600.0
+        except Exception:
+            age_h = None
+        por_job[job].append({
+            "to": str(d.get("to") or ""),
+            "agent": str(d.get("agent") or ""),
+            "kind": str(d.get("kind") or ""),
+            "form": normalize(note),
+            "age_h": age_h,
+        })
+
+    out = []
+    for job, posts in por_job.items():
+        # grupos (to, agent, forma) -> quantos posts, e quantos blocking
+        grupos = collections.defaultdict(list)
+        for p in posts:
+            grupos[(p["to"], p["agent"], p["kind"], p["form"])].append(p)
+        bloqueia = sum(len(v) - 1 for v in grupos.values() if len(v) > 1)
+        ids = set()
+        for p in posts:
+            if p["age_h"] is not None and p["age_h"] <= 24:
+                ids.add(id(p))
+        rel = {
+            "job": job,
+            "posts_total": len(posts),
+            "grupos_repetidos": sum(1 for v in grupos.values() if len(v) > 1),
+            "posts_bloqueaveis": bloqueia,
+            "posts_ultimas_24h_aprox": len(ids),
+            "agentes": sorted({p["agent"] for p in posts})[:4],
+            "to": sorted({p["to"] for p in posts})[:4],
+        }
+        out.append(rel)
+    out.sort(key=lambda r: -r["posts_total"])
+    total_posts = sum(r["posts_total"] for r in out)
+    total_bloq = sum(r["posts_bloqueaveis"] for r in out)
+    relatorio = {
+        "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "host": "termux",
+        "schema": 1,
+        "total_comentarios_lidos": len(rows),
+        "total_posts_classificados": total_posts,
+        "total_bloqueaveis_pela_chave": total_bloq,
+        "chave": "(to + agent + kind + forma do post)",
+        "por_job": out,
+        "garantias": {"publicados": 0, "alterados": 0, "apagados": 0},
+    }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w", encoding="utf-8") as f:
+        json.dump(relatorio, f, ensure_ascii=False, indent=1)
+    print(json.dumps({k: relatorio[k] for k in
+                      ("total_comentarios_lidos", "total_posts_classificados",
+                       "total_bloqueaveis_pela_chave")}, ensure_ascii=False, indent=1))
+    print("%-18s %6s %8s %8s" % ("job", "posts", "bloqueia", "24h~"))
+    for r in out:
+        print("%-18s %6d %8d %8d" % (r["job"], r["posts_total"],
+                                      r["posts_bloqueaveis"], r["posts_ultimas_24h_aprox"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
