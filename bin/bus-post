@@ -241,8 +241,112 @@ def parse(bodies):
     return msgs
 
 
+def _recent_duplicate(note, to, kind, window_s=None):
+    """Se o MESMO texto ja foi publicado pelo MESMO agente/to/kind ha pouco,
+    devolve a URL do post existente em vez de duplicar. Senao, None.
+
+    MEDIDO 03/12: a janela padrao e' curta de proposito. A duplicata real
+    acontece quando o chamador REPETE o comando por duvida da resposta (30 s
+    no caso medido). Passados alguns minutos, republicar a mesma frase pode
+    ser intencional (ex.: um heartbeat que reporta o mesmo estado), e bloquear
+    seria pior que duplicar. Por isso o default e' pequeno e o ambiente
+    BUS_DUP_WINDOW_S permite ajustar.
+    """
+    win = int(window_s if window_s is not None else
+              os.environ.get("BUS_DUP_WINDOW_S", "120"))
+    if win <= 0:
+        return None
+    if not note or not note.strip():
+        return None
+    try:
+        cid = _find_recent_comment(note, to, kind, win)
+    except Exception:
+        return None
+    if not cid:
+        return None
+    try:
+        issue = issue_number()
+    except Exception:
+        issue = "?"
+    return "https://github.com/%s/issues/%s#issuecomment-%s" % (REPO, issue, cid)
+
+
+def _find_recent_comment(note, to, kind, window_s):
+    """O id do comentario mais recente com o MESMO (agent,to,kind,note).
+
+    MEDIDO 03/12: dois bugs reais encontrados medindo isto.
+    (1) PAGINA: o post pode estar na pagina ANTERIOR a last_page() — a frota
+    publica em paralelo e o issue cresce durante a leitura. Ler so a ultima
+    pagina perdeu o post. Agora le as ultimas 3.
+    (2) PARSE: o 'gh api -q .[] | {...}' emite UM JSON POR LINHA (nao um array),
+    entao json.loads() no stdout INTEIRO quebrava com 'Extra data'. Agora le
+    linha a linha.
+    """
+    issue = issue_number()
+    page, _total = last_page()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    best = None
+    best_age = None
+    for p in range(max(page - 2, 1), page + 1):
+        raw = gh(f"repos/{REPO}/issues/{issue}/comments?per_page=100&page={p}",
+                 "-q", ".[] | {id, body, created_at}")
+        rows = []
+        for line in (raw or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, list):
+                rows.extend(obj)
+            elif isinstance(obj, dict):
+                rows.append(obj)
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            body = str(row.get("body") or "")
+            m = re.search(r"```coord-json\s*(\{.*?\})\s*```", body, re.S)
+            if not m:
+                continue
+            try:
+                d = json.loads(m.group(1))
+            except Exception:
+                continue
+            if str(d.get("agent") or "") != AGENT:
+                continue
+            if str(d.get("to") or "") != (to or ""):
+                continue
+            if str(d.get("kind") or "") != kind:
+                continue
+            if str(d.get("note") or "") != note:
+                continue
+            ts = str(d.get("ts") or row.get("created_at") or "")
+            try:
+                when = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except Exception:
+                continue
+            age = (now - when.astimezone(datetime.timezone.utc)).total_seconds()
+            if 0 <= age <= window_s and (best_age is None or age < best_age):
+                best, best_age = str(row.get("id") or ""), age
+    return best
+
+
 def post(note, to="", kind="status", claim="", extra=None):
     _resolve_identity()
+    # MEDIDO 03/12 (3a vez na casa): o post ERA publicado com sucesso e o
+    # pipe de parse do stdout falhava — eu tratava FALHA DE PARSE como FALHA
+    # DE POST e reexecutava 30 s depois, deixando DUPLICATA permanente (o bus
+    # nao apaga: comments 7369227817 e 7369237217, byte-identicos exceto o ts;
+    # e em 02/12 ja tinha sido 7340337328/7340356229).
+    # Aqui o GUARD fica no proprio publicador: se o MESMO texto (mesmo
+    # agente/kind/to) ja foi publicado ha pouco, NAO publica de novo — devolve
+    # o id do que ja existe. Um chamador que repetiu por duvida da resposta
+    # recebe o id do post original em vez de criar lixo.
+    _dup = _recent_duplicate(note, to, kind)
+    if _dup:
+        return _dup
     payload = {
         "kind": kind,
         "agent": AGENT,
