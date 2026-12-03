@@ -1,0 +1,168 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""testa-guard-rc3 — prova isolada que o guard rc=3 do phone-fs funciona.
+
+MEDIDO 03/12: apos a poda, nao sobrou NENHUM plano 'proposto' impossivel
+para testar o guard rc=3 (os 18 impossiveis foram cancelados). Para provar
+o guard sem tocar em plano real, este script monta um PLANO DE TESTE em
+/tmp com um alvo que NAO existe e um root FORA das raizes do phone-fs
+(que resolve para 0 raizes) — os dois jeitos de um plano impossivel.
+
+O plano de teste vive em /tmp (nao em ~/docs/planos), e o phone-fs nao tem
+como aplica-lo a partir dali — entao o teste e' sobre a FUNCAO, invocada
+dentro do processo, com PLANS apontando para um diretorio temporario.
+
+NUNCA toca ~/docs/planos, nunca move arquivo do dono, nunca apaga nada.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+HOME = os.path.expanduser("~")
+REPO = os.path.join(HOME, "projects/termux-assistant/bin/phone-fs")
+RUNTIME = os.path.join(HOME, "bin/phone-fs")
+SHARED = os.path.join(HOME, "ai-mesh/shared/scripts/phone-fs")
+
+
+def load(path):
+    spec = importlib.util.spec_from_loader("phone_fs_mod", loader=None)
+    mod = importlib.util.module_from_spec(spec)
+    src = open(path, encoding="utf-8").read()
+    src = src.replace('if __name__ == "__main__":', 'if False:')
+    exec(compile(src, path, "exec"), mod.__dict__)
+    return mod
+
+
+class A:
+    """Argumento falso para as funcoes do phone-fs."""
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def main():
+    fails = []
+    # MEDIDO 03/12: a 1a versao deste teste punha o CONTROLE NEGATIVO em /tmp e
+    # ele falhava com rc=3 — e o culpado era o TESTE, nao o guard: check_move
+    # exige origem/destino dentro das raizes allowlist do phone-fs, e /tmp nao
+    # e uma delas. O guard estava certo. Agora o controle usa um arquivo
+    # dentro de ~/docs (raiz permitida), num nome proprio, e e' removido no
+    # fim — nenhum plano real e tocado.
+    sandbox = os.path.join(HOME, "docs", ".testa-guard-rc3-sandbox")
+    os.makedirs(sandbox, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix="phonefs-guard-")
+    plans = os.path.join(tmpdir, "planos")
+    os.makedirs(plans)
+    os.makedirs(os.path.join(tmpdir, "docs"), exist_ok=True)
+
+    for label, path in (("repo", REPO), ("runtime", RUNTIME), ("shared", SHARED)):
+        if not os.path.isfile(path):
+            fails.append("%s: arquivo ausente %s" % (label, path))
+            continue
+        # MEDIDO 03/12: os 3 casos de cada copiaDividiam o mesmo tmpdir, e o
+        # caso 2 (quarantine, match='*.txt') varria as RAIZES — que incluem
+        # tmpdir/docs, onde o caso 3 tinha criado 'origem.txt'. O caso 2 da
+        # COPIA SEGUINTE encontrava o arquivo do caso 3 da copia ANTERIOR e o
+        # movia, quebrando o controle negativo. Agora cada caso tem o seu
+        # diretorio: nada de estado compartilhado entre casos nem entre copias.
+        for caso in ("moves-impossivel", "root-fora", "valido"):
+            tmpdir = tempfile.mkdtemp(prefix="phonefs-%s-" % caso)
+            plans = os.path.join(tmpdir, "planos")
+            os.makedirs(plans)
+            os.makedirs(os.path.join(tmpdir, "docs"), exist_ok=True)
+            os.makedirs(os.path.join(tmpdir, "ssd"), exist_ok=True)
+            mod = load(path)
+            mod.PLANS = plans
+            # MEDIDO 03/12: o 1o corte deste teste sobrescrevia so mod.HOME e
+            # achava que as raizes跟着; mas READ_ROOTS e ALLOW_PREFIXES sao
+            # DERIVADAS de HOME no momento do import — entao in_allowlist()
+            # continuava apontando para o HOME real e o controle negativo falhava
+            # (rc=3) em 2 das 3 copias. As listas tem de ser rederivadas junto.
+            mod.HOME = tmpdir  # os manifestos vao para o tmp, nunca para ~/docs
+            mod.READ_ROOTS = [
+                os.path.join(tmpdir, "storage/shared"),
+                os.path.join(tmpdir, "media"),
+                os.path.join(tmpdir, "docs"),
+                os.path.join(tmpdir, "archive"),
+                os.path.join(tmpdir, "projects"),
+                os.path.join(tmpdir, "ai-mesh"),
+                os.path.join(tmpdir, "ssd"),
+            ]
+            mod.ALLOW_PREFIXES = [
+                os.path.join(tmpdir, ".local/share/ai-mesh-sync-"),
+                os.path.join(tmpdir, ".local/state/ta-state.cache."),
+            ]
+
+            # --- caso 1: plano 'moves' com alvo inexistente -> rc=3, fica proposto
+            pid1 = "teste-moves-impossivel"
+            with open(os.path.join(plans, pid1 + ".json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "id": pid1, "status": "proposto", "acao": "moves", "match": "",
+                    "root": "todo", "itens": [{"de": os.path.join(tmpdir, "nao-existe.txt"),
+                                               "para": os.path.join(tmpdir, "destino.txt")}],
+                }, f)
+            rc = mod.cmd_apply(A(plan_id=pid1, yes=True, dry_run=False))
+            with open(os.path.join(plans, pid1 + ".json"), encoding="utf-8") as f:
+                p1 = json.load(f)
+            if rc != 3:
+                fails.append("%s/%s moves-impossivel: rc=%r esperado 3" % (label, caso, rc))
+            if p1.get("status") != "proposto":
+                fails.append("%s/%s moves-impossivel: status=%r esperado 'proposto'" % (label, caso, p1.get("status")))
+            if p1.get("executed") is not None:
+                fails.append("%s/%s moves-impossivel: ficou com executed=%r" % (label, caso, p1.get("executed")))
+
+            # --- caso 2: plano quarantine com root FORA das raizes -> rc=3
+            pid2 = "teste-root-fora"
+            with open(os.path.join(plans, pid2 + ".json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "id": pid2, "status": "proposto", "acao": "quarantine",
+                    "match": "*.txt", "root": os.path.join(tmpdir, "raiz-fora"), "note": "teste",
+                }, f)
+            rc = mod.cmd_apply(A(plan_id=pid2, yes=True, dry_run=False))
+            with open(os.path.join(plans, pid2 + ".json"), encoding="utf-8") as f:
+                p2 = json.load(f)
+            if rc != 3:
+                fails.append("%s/%s root-fora: rc=%r esperado 3" % (label, caso, rc))
+            if p2.get("status") != "proposto":
+                fails.append("%s/%s root-fora: status=%r esperado 'proposto'" % (label, caso, p2.get("status")))
+
+            # --- caso 3 (controle NEGATIVO): plano valido de 1 item -> rc=0 e executado
+            # A origem/destino tem de estar DENTRO das raizes allowlist do modulo
+            # (ver notas acima: as raizes sao rederivadas para o tmp do teste).
+            src = os.path.join(tmpdir, "docs", "origem.txt")
+            dst = os.path.join(tmpdir, "docs", "destino-ok.txt")
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("conteudo")
+            pid3 = "teste-valido"
+            with open(os.path.join(plans, pid3 + ".json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "id": pid3, "status": "proposto", "acao": "moves", "match": "",
+                    "root": "todo", "itens": [{"de": src, "para": dst, "size": 8}],
+                }, f)
+            rc = mod.cmd_apply(A(plan_id=pid3, yes=True, dry_run=False))
+            with open(os.path.join(plans, pid3 + ".json"), encoding="utf-8") as f:
+                p3 = json.load(f)
+            if rc != 0:
+                fails.append("%s/%s controle-negativo: rc=%r esperado 0" % (label, caso, rc))
+            if p3.get("status") != "executado":
+                fails.append("%s/%s controle-negativo: status=%r esperado 'executado'" % (label, caso, p3.get("status")))
+            if not os.path.isfile(dst):
+                fails.append("%s/%s controle-negativo: o arquivo nao foi movido" % (label, caso))
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    shutil.rmtree(tmpdir, ignore_errors=True)
+    shutil.rmtree(sandbox, ignore_errors=True)
+    if fails:
+        print("testa-guard-rc3: FAIL: " + "; ".join(fails), file=sys.stderr)
+        return 1
+    print("testa-guard-rc3: OK (3 copias x 3 casos = 9: moves-impossivel rc=3, "
+          "root-fora rc=3, controle-negativo rc=0 — nenhum plano real tocado)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
