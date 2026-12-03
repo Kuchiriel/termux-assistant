@@ -1,0 +1,221 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""bus-post-safe — publica no bus SEM RISCO de duplicata.
+
+MEDIDO 03/12 (duas vezes, pelo mesmo mecanismo): o POST era publicado com
+sucesso, mas o pipe de parse do stdout falhava — o bus-post devolve JSON
+MULTI-LINHA e eu redirecionei direto para um `json.load(sys.stdin)`. Eu
+tratei FALHA DE PARSE como FALHA DE POST e reexecutei 30 s depois: o bus
+nao apaga, entao ficou uma DUPLICATA (comments 7369227817 e 7369237217,
+byte-identicos exceto o ts). A casa JA tinha registrado essa licao em 02/12
+(7340337328 / 7340356229) e eu repeti.
+
+Este wrapper existe para tornar a regra MECANICA:
+
+  1. publica UMA vez;
+  2. extrai o id do resultado SEM pipe de parser (o proprio stdout do
+     bus-post ja vem como "bus: publicado <url>");
+  3. CONFIRMA pelo ID (gh api) que o comentario existe e que o corpo tem
+     o texto esperado (contando caracteres);
+  4. se algo falhar, DIAGNOSTICA e NAO reexecuta o post.
+
+FALHA DE PARSE != FALHA DE POST: antes de reexecutar qualquer publicacao,
+verifique pelo ID o que ja foi publicado.
+
+uso:
+  bus-post-safe "texto" [--to COD] [--kind msg] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+BUS_POST = os.path.join(HOME, "bin/bus-post")
+REPO = "Kuchiriel/mt5"
+# MEDIDO 03/12: o bus-post devolve a URL da API, que traz
+# '.../issues/comments/<id>' — mas o html_url traz '#issuecomment-<id>'. O
+# 1o self-test falhou por causa disso (a forma com '#' nao casava). As DUAS
+# formas sao aceitas.
+ID_RE = re.compile(r"(?:issues/comments/(\d+)|issuecomment-(\d+))")
+
+
+def run(cmd, timeout):
+    """Roda um comando com timeout e devolve (rc, stdout, stderr)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or ""), (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout de %ss" % timeout
+    except Exception as exc:
+        return 125, "", "%s: %s" % (type(exc).__name__, exc)
+
+
+def comment_body(cid, timeout=60):
+    """(existe, corpo) do comentario pelo ID. NUNCA por listagem (race)."""
+    rc, out, err = run(["gh", "api", "repos/%s/issues/comments/%s" % (REPO, cid)],
+                       timeout)
+    if rc != 0:
+        return False, ""
+    try:
+        d = json.loads(out)
+    except Exception:
+        return False, ""
+    return True, str(d.get("body") or "")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("text", nargs="?", default="")
+    ap.add_argument("--to", default="")
+    ap.add_argument("--kind", default="status")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="so mostra o comando que seria rodado (nao publica)")
+    ap.add_argument("--timeout", type=int, default=180)
+    ap.add_argument("--self-test", action="store_true",
+                    help="testa a extracao de id e a confirmacao pelo ID")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    if not args.text:
+        ap.print_help()
+        return 2
+    if not os.path.isfile(BUS_POST):
+        print("bus-post-safe: bus-post ausente em %s" % BUS_POST, file=sys.stderr)
+        return 2
+
+    cmd = [BUS_POST, args.text, "--to", args.to, "--kind", args.kind]
+    if args.dry_run:
+        print("bus-post-safe: DRY-RUN, nao publica. Comando:")
+        print("  " + " ".join(cmd))
+        return 0
+
+    # --- 1. publica UMA vez. O stdout vai para um ARQUIVO (nunca para um
+    # pipe com parser): e' o que evita a falha que gerou a duplicata.
+    outfile = os.path.join(HOME, ".local/state/bus-post-safe.last")
+    os.makedirs(os.path.dirname(outfile), exist_ok=True)
+    rc, out, err = run(cmd, args.timeout)
+    with open(outfile, "w", encoding="utf-8") as f:
+        f.write(out)
+        if err:
+            f.write("\n--- stderr ---\n" + err)
+    if rc != 0:
+        print("bus-post-safe: o POST FALHOU (rc=%d). NADA foi republicado." % rc,
+              file=sys.stderr)
+        print("stdout/stderr salvos em %s" % outfile, file=sys.stderr)
+        if err:
+            print(err.strip()[:400], file=sys.stderr)
+        return 1
+
+    # --- 2. extrai o id do ARQUIVO (nunca de um pipe)
+    cid = ""
+    with open(outfile, encoding="utf-8", errors="replace") as f:
+        saved = f.read()
+    m = ID_RE.search(saved)
+    if m:
+        cid = m.group(1) or m.group(2) or ""
+    if not cid:
+        print("bus-post-safe: o POST parece ter RODADO (rc=0), mas nao achei o id "
+              "no stdout. NAO vou reexecutar: falha de parse != falha de post.",
+              file=sys.stderr)
+        print("stdout salvo em %s — verifique e, se o post entrou, siga o id ali."
+              % outfile, file=sys.stderr)
+        return 3
+
+    # --- 3. CONFIRMA pelo ID: o comentario existe e tem o texto esperado
+    exists, body = comment_body(cid)
+    if not exists:
+        print("bus-post-safe: o id %s foi extraido mas o comentario NAO aparece "
+              "pelo ID. NAO reexecuto." % cid, file=sys.stderr)
+        return 4
+    # o corpo do GitHub embrulha o texto no envelope coord-json; o texto
+    # aparece dentro dele. Conta a menor das duas occurencias.
+    n_esperado = len(args.text)
+    n_real = body.count(args.text[:60]) if len(args.text) >= 60 else body.count(args.text)
+    if n_esperado and n_real == 0:
+        print("bus-post-safe: comentario %s existe mas o texto esperado NAO "
+              "aparece nele. NAO reexecuto (pode ser normalizacao do envelope)." % cid,
+              file=sys.stderr)
+        return 5
+
+    print("bus-post-safe: OK id=%s texto_confirmado=%s" % (cid, n_real > 0))
+    print("  https://github.com/%s/issues/%s#issuecomment-%s" % (REPO, "159", cid))
+    return 0
+
+
+def self_test():
+    """Testa a extracao de id, a confirmacao pelo ID e os DOIS cenarios que
+    causaram a duplicata — sem publicar nada."""
+    fails = []
+    cases = [
+        ("bus: publicado {\"url\":\"https://api.github.com/repos/Kuchiriel/mt5/"
+         "issues/comments/7369237217\",\"html_url\":\"...\"}",
+         "7369237217"),
+        ("bus: publicado https://github.com/Kuchiriel/mt5/issues/159#issuecomment-7370028436",
+         "7370028436"),
+    ]
+    for texto, esperado in cases:
+        m = ID_RE.search(texto)
+        got = (m.group(1) or m.group(2)) if m else ""
+        if got != esperado:
+            fails.append("extracao: %r esperado %r" % (got, esperado))
+    if ID_RE.search("bus: publicado sem id nenhum"):
+        fails.append("extracao casou texto sem id")
+
+    # confirmacao real pelo ID (o mesmo post de 03/12)
+    exists, body = comment_body("7369237217")
+    if not exists:
+        fails.append("confirmacao: o comment 7369237217 nao foi encontrado pelo ID")
+    elif "AUDITORIA DE COERENCIA" not in body:
+        fails.append("confirmacao: o corpo do comment nao tem o texto esperado")
+
+    # --- os 2 cenarios que GERARAM A DUPLICATA (o post roda, mas nao da para
+    # ler o id). O wrapper tem de DIAGNOSTICAR e NUNCA reexecutar.
+    global run
+    orig_run = run
+
+    class A:
+        pass
+
+    a = A()
+    a.text = "mensagem de teste"
+    a.to = ""
+    a.kind = "msg"
+    a.timeout = 5
+    a.dry_run = False
+    a.self_test = False
+
+    def fake_sem_id(cmd, timeout):
+        return 0, "bus: publicado SEM ID NO STDOUT\n", ""
+
+    run = fake_sem_id
+    rc = main(["mensagem de teste"])
+    if rc != 3:
+        fails.append("cenario 'post rodou sem id': rc=%r esperado 3 (diagnostica, NAO reexecuta)" % rc)
+
+    def fake_falhou(cmd, timeout):
+        return 1, "", "ERRO ao publicar no bus: boom\n"
+
+    run = fake_falhou
+    rc = main(["mensagem de teste"])
+    if rc != 1:
+        fails.append("cenario 'post falhou': rc=%r esperado 1" % rc)
+
+    run = orig_run
+    if fails:
+        print("bus-post-safe self-test: FAIL: " + "; ".join(fails), file=sys.stderr)
+        return 1
+    print("bus-post-safe self-test: OK (2 casos de extracao de id + confirmacao real "
+          "pelo ID 7369237217 + 2 cenarios de falha: post-rodou-sem-id rc=3 e "
+          "post-falhou rc=1 — sem publicar nada)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
