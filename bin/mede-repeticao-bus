@@ -55,7 +55,13 @@ def normalize(text):
 
 
 def fetch_all():
-    """Todos os comentarios do issue, PAGINADOS (grep em pagina curta mente)."""
+    """Todos os comentarios do issue, PAGINADOS.
+
+    MEDIDO 03/12: o 'gh api --paginate' com filtro aplicado DEPOIS agrega
+    SO A ULTIMA PAGINA — por isso uma contagem feita com ele dava 1 (ou 30)
+    em vez de 62. Aqui a paginacao e' feita no python, somando pagina a
+    pagina, e o total e' conferido contra o que a API devolveu.
+    """
     rows = []
     page = 1
     while True:
@@ -115,6 +121,7 @@ def main():
         "host": "termux",
         "schema": 1,
         "total_comentarios_lidos": len(rows),
+        "paginas_lidas": (len(rows) + 99) // 100,
         "grupos_distintos": len(grupos),
         "grupos_repetidos": len(repetidos),
         "posts_em_grupos_repetidos": sum(len(v) for v in repetidos.values()),
@@ -126,6 +133,10 @@ def main():
                  "ultimo": v[-1][1], "login": v[0][2], "assinatura": k[:110]}
                 for k, v in top[:15]],
         "garantias": {"publicados": 0, "alterados": 0, "apagados": 0},
+        "nota_paginacao": ("a contagem soma pagina a pagina no python: o "
+                           "'gh --paginate' com filtro aplicado DEPOIS agrega "
+                           "so a ultima pagina (MEDIDO 03/12: contava 30 em vez "
+                           "de 62)"),
     }
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
