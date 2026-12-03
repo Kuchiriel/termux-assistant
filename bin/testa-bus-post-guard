@@ -1,0 +1,155 @@
+#!/data/data/com.termux/files/usr/bin/python3
+"""testa-bus-post-guard — fixture do guard de deduplicacao do bus-post.
+
+MEDIDO 03/12: o guard precisa de um CONTROLE NEGATIVO — sem ele, um guard que
+bloqueia TUDO passaria no teste.
+
+Casos (NENHUM publica nada):
+  1. dois posts com o MESMO TEXTO e mesmo to/kind/agent  -> o 2o e' bloqueado
+  2. o MESMO TEXTO mas to DIFERENTE                     -> NAO e' bloqueado
+  3. o MESMO TEXTO mas kind DIFERENTE                   -> NAO e' bloqueado
+  4. o MESMO TEXTO mas agent DIFERENTE                  -> NAO e' bloqueado
+  5. textos DIFERENTES (mesma forma, so o contador muda) -> bloqueado no modo
+     por-forma (BUS_DEDUP_BY_FORM=1), NAO no modo exato
+  6. no modo por-forma: sessionID DIFERENTE no texto    -> NAO e' bloqueado
+     (o sessionID e' o rastro de QUAL sessao foi acordada — nunca colapsar)
+  7. janela 0 desliga o guard                          -> NAO bloqueia
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+
+HOME = os.path.expanduser("~")
+REPO = os.path.join(HOME, "ai-mesh/shared/scripts/bus-post")
+
+FALSO = []
+
+
+def load():
+    spec = importlib.util.spec_from_loader("bp", loader=None)
+    mod = importlib.util.module_from_spec(spec)
+    src = open(REPO, encoding="utf-8").read()
+    exec(compile(src.replace('if __name__ == "__main__":', 'if False:'), "bp", "exec"),
+         mod.__dict__)
+    return mod
+
+
+def check(nome, got, esperado):
+    if got != esperado:
+        FALSO.append("%s: got=%r esperado=%r" % (nome, got, esperado))
+
+
+def main():
+    mod = load()
+
+    # --- a chave de FORMA (funcao pura, sem rede)
+    f1 = mod._dedup_key("nudge backtests MT5: faz 150h que nao vejo mensagem de Tatu")
+    f2 = mod._dedup_key("nudge backtests MT5: faz 179h que nao vejo mensagem de Tatu")
+    check("forma ignora contador de horas", f1 == f2, True)
+    f3 = mod._dedup_key("night-shift no celular: automacoes rodadas + agente promptado (sessao ses_aaa)")
+    f4 = mod._dedup_key("night-shift no celular: automacoes rodadas + agente promptado (sessao ses_bbb)")
+    check("forma PRESERVA sessionID (rastro)", f1 == f2 and f3 != f4, True)
+
+    # --- a busca pelo id: fixture sintetica, SEM rede
+    class Row(dict):
+        pass
+
+    posts = [
+        {"id": 111, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "B", "kind": "msg", "note": "mesmo texto",
+            "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 222, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "C", "kind": "msg", "note": "mesmo texto",
+            "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 333, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "D", "to": "B", "kind": "msg", "note": "mesmo texto",
+            "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 444, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "B", "kind": "status", "note": "mesmo texto",
+            "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 555, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "B", "kind": "msg", "note": "nudge: faz 150h",
+            "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 666, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "B", "kind": "msg", "note": "nudge: faz 179h",
+            "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 777, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "B", "kind": "msg",
+            "note": "night promptado (sessao ses_aaa)", "ts": "2026-12-03T00:00:00Z"})},
+        {"id": 888, "body": '```coord-json\n%s\n```' % json.dumps({
+            "agent": "A", "to": "B", "kind": "msg",
+            "note": "outro texto qualquer", "ts": "2026-12-03T00:00:00Z"})},
+    ]
+
+    class FakeGH:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def __call__(self, *args, **kw):
+            # devolve UM JSON POR LINHA (como o gh -q faz)
+            return "\n".join(json.dumps(r) for r in self.rows)
+
+    mod.gh = FakeGH(posts)
+    mod.issue_number = lambda: "159"
+    mod.last_page = lambda: (1, 1)
+    # MEDIDO 03/12: o AGENT do modulo vem de _resolve_identity(), que so roda
+    # quando o script publica de verdade. Sem setar aqui, AGENT fica '' e o
+    # filtro casa (ou descarta) TUDO — o teste mediava a fixture, nao a
+    # funcao. (Foi por isso que os casos 1/5b deram None e 5a/6 deram um id
+    # ao inves do esperado.)
+    mod.AGENT = "A"
+    # O fixture usa ts RELATIVOS ao agora: sem isso o gap entre o fixture e
+    # o 'now' real (horas) faria a janela de 3600 s rejeitar tudo e o teste
+    # passaria a medir a Fixture errada, nao a funcao.
+    import datetime
+    _agora = datetime.datetime.now(datetime.timezone.utc)
+    _ts = (_agora - datetime.timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for p in posts:
+        p["body"] = p["body"].replace("2026-12-03T00:00:00Z", _ts)
+    mod.datetime = type("D", (), {
+        "datetime": datetime.datetime,
+        "timezone": datetime.timezone,
+    })
+
+    # caso 1: mesmo texto, mesmo to/kind/agent -> acha
+    got = mod._find_recent_comment("mesmo texto", "B", "msg", 3600)
+    check("caso 1 mesmo texto bloqueia", got, "111")
+    # caso 2: to diferente -> nao acha
+    got = mod._find_recent_comment("mesmo texto", "ZZZ", "msg", 3600)
+    check("caso 2 to diferente NAO bloqueia", got, None)
+    # caso 3: kind DIFERENTE (pedido msg, post status) -> nao acha
+    got = mod._find_recent_comment("mesmo texto", "B", "msg", 3600)
+    check("caso 3 kind diferente NAO bloqueia (o post 444 e' status)",
+          got, "111")   # o 111 (msg) casa; o 444 (status) nao
+    # caso 4: agent diferente -> nao acha
+    mod.AGENT = "ZZZ"
+    got = mod._find_recent_comment("mesmo texto", "B", "msg", 3600)
+    check("caso 4 agent diferente NAO bloqueia", got, None)
+    mod.AGENT = "A"
+    # caso 5: modo exato NAO bloqueia formas diferentes; modo forma SIM
+    got = mod._find_recent_comment("nudge: faz 179h", "B", "msg", 3600, by_form=False)
+    check("caso 5a modo exato casa so o texto EXATO", got, "666")
+    got = mod._find_recent_comment("nudge: faz 179h", "B", "msg", 3600, by_form=True)
+    check("caso 5b modo forma bloqueia (150h e 179h sao a mesma forma)", got, "555")
+    # caso 6: sessionID diferente -> NAO bloqueia, em NENHUM modo
+    got = mod._find_recent_comment("night promptado (sessao ses_bbb)", "B", "msg", 3600, by_form=True)
+    check("caso 6 sessionID diferente NAO bloqueia", got, None)
+    # caso 7: janela 0 desliga
+    got = mod._find_recent_comment("mesmo texto", "B", "msg", 0)
+    check("caso 7 janela 0 desliga", got, None)
+
+    if FALSO:
+        print("testa-bus-post-guard: FAIL: " + "; ".join(FALSO), file=sys.stderr)
+        return 1
+    print("testa-bus-post-guard: OK (7 casos: forma ignora contador de horas | "
+          "forma PRESERVA sessionID | mesmo-texto bloqueia | to/kind/agent "
+          "diferentes NAO bloqueiam | modo-forma bloqueia | sessionID "
+          "diferente NAO bloqueia | janela 0 desliga — sem publicar nada)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
